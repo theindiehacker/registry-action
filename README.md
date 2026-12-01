@@ -8,6 +8,7 @@ Action は Terraform の [credentials helper](https://developer.hashicorp.com/te
 - PC では、この helper ではなく `terraform login <host>` を使います ([PC から helper を消す](#-pc-から-helper-を消す))。
 - モジュールを registry に上げる reusable workflow もあります ([モジュールの upload](#-モジュールの-upload))。
 - Docker イメージを会社の Artifact Registry (Google Cloud) か ECR (AWS) に push する reusable workflow もあります ([Docker イメージの publish](#-docker-イメージの-publish))。
+- イメージを検査して Cloud Run にデプロイする reusable workflow もあります ([Cloud Run へのデプロイ](#-cloud-run-へのデプロイ))。
 - registry の Python のパッケージを uv で取得・公開するための Action もあります ([Python のパッケージ (uv)](#-python-のパッケージ-uv))。
 
 ## 📖 使い方
@@ -255,6 +256,112 @@ jobs:
   ```
 - **イメージ**: ラベル `org.opencontainers.image.source` (リポジトリ)・`revision` (コミット)・`version` を付けます。プラットフォームは runner (`linux/amd64`) です。
 
+## 🚚 Cloud Run へのデプロイ
+
+`.github/workflows/deploy.yml` は、publish.yml が出した digest 指定のイメージを [Trivy](https://trivy.dev/) で検査し、**通ったときだけ**、その digest のまま Cloud Run (サービスか Job) にデプロイする reusable workflow です。認証は GitHub の OIDC で、WIF でデプロイ用の SA を借ります (鍵は要りません)。
+
+```yaml
+# 呼び出し元のリポジトリの .github/workflows/deploy.yml
+name: "🚚 デプロイ"
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  publish:
+    permissions:
+      contents: read
+      id-token: write
+    uses: theindiehacker/registry-action/.github/workflows/publish.yml@v6.0.0
+    with:
+      image: api
+      version: ${{ github.sha }}
+      repository: ${{ vars.IMAGE_REPOSITORY }}
+      workload_identity_provider: ${{ vars.WIF_PROVIDER_NAME }}
+      service_account: ${{ vars.IMAGE_SERVICE_ACCOUNT_EMAIL }}
+
+  deploy:
+    needs: publish
+    permissions:
+      contents: read
+      id-token: write  # WIF に要る
+    # SHA ではなくリリースタグで呼ぶ (下の「タグで呼ぶ」)
+    uses: theindiehacker/registry-action/.github/workflows/deploy.yml@v6.0.0
+    with:
+      workload_identity_provider: ${{ vars.WIF_PROVIDER_NAME }}
+      service_account: ${{ vars.DEPLOY_SERVICE_ACCOUNT_EMAIL }}
+      environment: production
+      project: my-project
+      region: asia-northeast1
+      image: ${{ needs.publish.outputs.image }}  # <リージョン>-docker.pkg.dev/<プロジェクト>/<リポジトリ>/<イメージ>@sha256:…
+      service: api  # Job なら job: migrate
+```
+
+- **タグで呼ぶ**: デプロイ用の SA を借りられるのは、この workflow をリリースタグ (`@refs/tags/v…`) で使い、GitHub の Environment を通したジョブだけです (ID トークンの `job_workflow_ref` と `environment`)。SHA で指定すると `job_workflow_ref` が `@<SHA>` になり、借りられません。`main` を指定しても借りられません。Environment は、`development` 以外は `main` からだけ借りられます。
+- **digest だけ**: `image` は `@sha256:<64 桁>` の digest だけを受け付けます。タグは付け替えられるので、検査したものと別のものがデプロイされるのを防ぐためです。
+- **止める重大度**: CRITICAL と HIGH のうち、修正版があるもの (`--ignore-unfixed`) が 1 つでもあれば、ジョブは失敗し、デプロイの step は動きません。検査は脆弱性だけです (`--scanners vuln`)。脆弱性の DB は `mirror.gcr.io/aquasec/trivy-db` から取ります。
+- **Trivy**: 版と SHA-256 を workflow に固定し、ダウンロードを確かめてから入れます。Artifact Registry へは、認証で得たアクセストークンで入ります (引数・ログには出しません)。
+- **検査から外す**: 直せない・影響しない脆弱性は、呼び出し元のリポジトリの `.trivyignore.yaml` (`ignore_file`) に書きます。ファイルが無ければ何も外しません。どの項目 (`vulnerabilities`・`misconfigurations`・`secrets`・`licenses`) にも、`statement` (理由) と `expired_at` (期限。`YYYY-MM-DD`) が要り、足りなければ検査の前に失敗します。期限を過ぎた項目は、Trivy が外しません。
+  ```yaml
+  # .trivyignore.yaml
+  vulnerabilities:
+    - id: CVE-2026-12345
+      statement: ベースイメージの修正待ち。この経路は外から届かない
+      expired_at: 2026-12-31
+      paths:
+        - "usr/lib/x86_64-linux-gnu/libfoo.so.1"  # 省くと、すべての場所
+  ```
+
+### 入力
+
+| 入力 | 既定 | 説明 |
+|---|---|---|
+| `workload_identity_provider` | (必須) | WIF のプロバイダー |
+| `service_account` | (必須) | デプロイ用の SA のメール |
+| `environment` | (必須) | GitHub の Environment の名前 (SA を借りる条件) |
+| `project` | (必須) | Cloud Run のプロジェクト |
+| `region` | (必須) | Cloud Run のリージョン |
+| `image` | (必須) | `<リージョン>-docker.pkg.dev/<プロジェクト>/<リポジトリ>/<イメージ>@sha256:<64 桁>`。publish.yml の出力 `image` |
+| `service` | | Cloud Run のサービス。`job` とどちらか 1 つだけ |
+| `job` | | Cloud Run の Job。`service` とどちらか 1 つだけ |
+| `ignore_file` | `.trivyignore.yaml` | 検査から外すものを書いた Trivy の YAML (リポジトリの中の相対パス) |
+
+### SHA の固定から外す
+
+この workflow は、タグで呼ぶ必要があるので、アプリのリポジトリの SHA の固定の検査・自動化から、この呼び出しだけを外します。設定の書き方は各ツールの docs のとおりです (版によって変わりうるため、使う版で確かめてください)。
+
+```yaml
+# ghalint.yaml
+excludes:
+  - policy_name: action_ref_should_be_full_length_commit_sha
+    action_name: theindiehacker/registry-action/.github/workflows/deploy.yml
+```
+
+```yaml
+# zizmor.yml
+rules:
+  unpinned-uses:
+    config:
+      policies:
+        "theindiehacker/registry-action/.github/workflows/deploy.yml": ref-pin
+        "*": hash-pin
+```
+
+```json
+// renovate.json: helpers:pinGitHubActionDigests を使っていても、この呼び出しは SHA にしない (タグの更新だけを提案する)
+{
+  "packageRules": [
+    {
+      "matchManagers": ["github-actions"],
+      "matchPackageNames": ["theindiehacker/registry-action"],
+      "pinDigests": false
+    }
+  ]
+}
+```
+
 ## 🐍 Python のパッケージ (uv)
 
 registry の Python のパッケージを、CI から `uv add`・`uv sync`・`uv publish` できるようにします。Action (`uv/`) が ID トークン (audience は `https://<host>/v2`) を取り、uv が読む環境変数に入れます。シークレットは要りません。
@@ -331,6 +438,9 @@ bash tests/uv_test.sh
 
 # イメージの publish の reusable workflow (docker・jq・yq が要る。ローカルの registry:2 と偽の aws コマンドで動かす)
 bash tests/publish_test.sh
+
+# Cloud Run へのデプロイの reusable workflow (jq・yq が要る。偽の trivy・gcloud・curl で動かす)
+bash tests/deploy_test.sh
 ```
 
 ### リリース
