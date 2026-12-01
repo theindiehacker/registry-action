@@ -56,6 +56,10 @@ jobs:
     name: "${{ inputs.service || inputs.job }} を deploy"
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    # run の step を、テストと同じ bash -eo pipefail で動かす
+    defaults:
+      run:
+        shell: bash
     # ID トークンの environment になる (デプロイ用の SA を借りる条件)
     environment: ${{ inputs.environment }}
     permissions:
@@ -150,7 +154,8 @@ jobs:
             exit 1
           fi
           # 先頭が、vulnerabilities・misconfigurations・secrets・licenses だけの map であること (ほかのキーは、Trivy が読んでも、ここで確かめられない)
-          if ! keys=$(yq -r 'keys | .[]' "$IGNORE_FILE"); then
+          # (空のファイル・コメントだけのファイルは、何も外さない設定として通す)
+          if ! keys=$(yq -r '(. // {}) | keys | .[]' "$IGNORE_FILE"); then
             echo "::error file=$IGNORE_FILE::YAML の map (vulnerabilities・misconfigurations・secrets・licenses) として読めません"
             exit 1
           fi
@@ -176,6 +181,11 @@ jobs:
             exit 1
           fi
           invalid=0
+          # 引用符で囲んだ日付 ("2026-12-31") は、Trivy が RFC 3339 の時刻として読めず断るため、ここでも断る
+          if grep -Eq '^[[:space:]-]*expired_at:[[:space:]]*["'"'"']' "$IGNORE_FILE"; then
+            echo "::error file=$IGNORE_FILE::expired_at は、引用符で囲まずに書いてください (expired_at: 2026-12-31)"
+            invalid=1
+          fi
           while IFS='|' read -r section statement_length expired_length expired_at id; do
             # mikefarah 版の yq は、空の一覧からも、中身の空の行を 1 つ返すことがあるため飛ばす (本物の項目は、statement の長さが数字で入る)
             if [ -z "$section" ] || [ -z "$statement_length" ]; then continue; fi

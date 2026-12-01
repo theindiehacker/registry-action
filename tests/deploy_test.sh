@@ -7,6 +7,7 @@ set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 workflow="$root/.github/workflows/deploy.yml"
 work=$(mktemp -d)
+: "${work:?}"
 failures=0
 
 cleanup() {
@@ -24,6 +25,12 @@ step_script() {
   fi
   printf '%s\n' "$script"
 }
+
+# deploy.yml の job の設定: run の step は bash (-eo pipefail) で動く
+if [ "$(yq -r '.jobs.deploy.defaults.run.shell' "$workflow")" != "bash" ]; then
+  echo "defaults.run.shell が bash でない" >&2
+  failures=$((failures + 1))
+fi
 
 # deploy.yml の id の step の項目 (with・env など) を取り出す
 step_field() {
@@ -133,7 +140,7 @@ vulnerabilities:
 misconfigurations:
   - id: AVD-DS-0002
     statement: 検証用のイメージ
-    expired_at: "2026-12-31"
+    expired_at: 2026-12-31
 secrets:
   - id: aws-access-key-id
     statement: テスト用の鍵
@@ -152,6 +159,19 @@ fi
 
 printf 'vulnerabilities: []\n' > "$ws/.trivyignore.yaml"
 expect_ok "ignore: 項目が空の設定は通る" run_ignore
+
+# 空のファイル・コメントだけのファイルは、何も外さない設定として通る (mikefarah 版の yq は null の keys で失敗しやすい)
+: > "$ws/.trivyignore.yaml"
+expect_ok "ignore: 空のファイルは通る" run_ignore
+printf '# 今は外すものが無い\n' > "$ws/.trivyignore.yaml"
+expect_ok "ignore: コメントだけのファイルは通る" run_ignore
+
+# 引用符で囲んだ期限は、Trivy が RFC 3339 として読めず断るので、ここでも断る
+for quoted in '"2026-12-31"' "'2026-12-31'"; do
+  printf 'vulnerabilities:\n  - id: X-1\n    statement: 理由\n    expired_at: %s\n' "$quoted" > "$ws/.trivyignore.yaml"
+  expect_fail "ignore: 引用符で囲んだ期限 ($quoted) は失敗する" run_ignore
+  if grep -q "引用符" "$work/log"; then pass "ignore: 引用符の案内を出す"; else fail "ignore: 引用符の案内が無い"; fi
+done
 
 for section in vulnerabilities misconfigurations secrets licenses; do
   printf '%s:\n  - id: X-1\n    statement: 理由\n' "$section" > "$ws/.trivyignore.yaml"

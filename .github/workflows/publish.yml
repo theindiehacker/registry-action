@@ -76,6 +76,10 @@ jobs:
     name: "${{ inputs.image }}:${{ inputs.version }} を publish"
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    # run の step を、テストと同じ bash -eo pipefail で動かす
+    defaults:
+      run:
+        shell: bash
     permissions:
       contents: read  # 呼び出し元のリポジトリの checkout
       id-token: write  # WIF のトークン・IAM ロールを借りるときに使う ID トークン
@@ -208,15 +212,29 @@ jobs:
             exit 1
           fi
           echo "::add-mask::$id_token"
-          # STS で、ID トークンを federated token (アクセストークン) に替える
-          if ! response=$(SUBJECT_TOKEN="$id_token" AUDIENCE="//iam.googleapis.com/$WORKLOAD_IDENTITY_PROVIDER" jq -n '{
-              grantType: "urn:ietf:params:oauth:grant-type:token-exchange",
-              requestedTokenType: "urn:ietf:params:oauth:token-type:access_token",
-              subjectTokenType: "urn:ietf:params:oauth:token-type:jwt",
-              scope: "https://www.googleapis.com/auth/cloud-platform",
-              audience: env.AUDIENCE,
-              subjectToken: env.SUBJECT_TOKEN
-            }' | curl -sS --max-time 30 -X POST -H "Content-Type: application/json" --data-binary @- -w $'\n%{http_code}' "$STS_URL"); then
+          # STS で、ID トークンを federated token (アクセストークン) に替える。繋がらない・429・5xx のときは 3 回まで試す (応答の本文は出さない)
+          payload=$(SUBJECT_TOKEN="$id_token" AUDIENCE="//iam.googleapis.com/$WORKLOAD_IDENTITY_PROVIDER" jq -n '{
+            grantType: "urn:ietf:params:oauth:grant-type:token-exchange",
+            requestedTokenType: "urn:ietf:params:oauth:token-type:access_token",
+            subjectTokenType: "urn:ietf:params:oauth:token-type:jwt",
+            scope: "https://www.googleapis.com/auth/cloud-platform",
+            audience: env.AUDIENCE,
+            subjectToken: env.SUBJECT_TOKEN
+          }')
+          connected=0
+          for attempt in 1 2 3; do
+            connected=0
+            # 本文はプロセス置換で渡す (コマンドラインにもファイルにも置かず、やり直しのたびに作り直す)
+            if response=$(curl -sS --max-time 30 -X POST -H "Content-Type: application/json" --data-binary @<(printf '%s' "$payload") -w $'\n%{http_code}' "$STS_URL"); then
+              connected=1
+              case "${response##*$'\n'}" in
+                429 | 5??) ;;
+                *) break ;;
+              esac
+            fi
+            if [ "$attempt" -lt 3 ]; then sleep "${STS_RETRY_DELAY:-2}"; fi
+          done
+          if [ "$connected" != "1" ]; then
             echo "::error::STS ($STS_URL) に繋がりません"
             exit 1
           fi
@@ -253,7 +271,7 @@ jobs:
           case "$status" in
             200) ;;
             404 | 403)
-              echo "::error::置き場 $STORE ($PROJECT) を読めません。registry の管理画面の「イメージ」で、$GITHUB_REPOSITORY の置き場を作ってください (作ってあれば、このリポジトリから main か保護したタグの push・workflow_dispatch・release で呼んでいるかを確かめてください)"
+              echo "::error::置き場 $STORE ($PROJECT) を読めません。registry の管理画面の「イメージ」で、$GITHUB_REPOSITORY の置き場を作ってください (作ってあれば、このリポジトリの保護した main か保護したタグから、push・workflow_dispatch・release で、この workflow をタグか main で (SHA ではなく) 呼んでいるかを確かめてください)"
               exit 1
               ;;
             *)
@@ -270,7 +288,7 @@ jobs:
           role-to-assume: ${{ inputs.aws_role_arn }}
           aws-region: ${{ steps.check.outputs.region }}
           audience: sts.amazonaws.com
-          # 認証情報は login の step にだけ渡す (後の step・ビルドの環境変数に残さない)
+          # AWS の認証情報は login の step にだけ渡す (後の step・ビルドの環境変数に残さない)
           output-credentials: true
           output-env-credentials: false
 

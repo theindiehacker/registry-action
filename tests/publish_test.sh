@@ -8,6 +8,7 @@ set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 workflow="$root/.github/workflows/publish.yml"
 work=$(mktemp -d)
+: "${work:?}"
 port=${REGISTRY_PORT:-5000}
 registry="localhost:$port"
 container="publish-test-registry-$$"
@@ -229,6 +230,19 @@ done
 
 # ---- クラウドの認証 (auth・store・aws-auth) ----
 
+# WIF のトークンは、store・login の step に、auth の出力のまま渡す
+if [ "$(step_field store env.TOKEN)" = '${{ steps.auth.outputs.access_token }}' ] &&
+  [ "$(step_field login env.TOKEN)" = '${{ steps.auth.outputs.access_token }}' ]; then
+  pass "auth: store・login の step の TOKEN は、auth の出力 access_token"
+else
+  fail "auth: TOKEN の渡し方が違う: $(step_field store env.TOKEN) / $(step_field login env.TOKEN)"
+fi
+if [ "$(yq -r '.jobs.publish.defaults.run.shell' "$workflow")" = "bash" ]; then
+  pass "shell: run の step は bash (-eo pipefail) で動く"
+else
+  fail "shell: defaults.run.shell が bash でない"
+fi
+
 if [ "$(step_if auth)" = "inputs.cloud == 'google'" ] && [ "$(step_if store)" = "inputs.cloud == 'google'" ] &&
   [ "$(step_if aws-auth)" = "inputs.cloud == 'aws'" ]; then
   pass "auth: Google Cloud の認証・置き場の確かめと AWS の認証は、選んだクラウドのほうだけ動く"
@@ -248,8 +262,9 @@ fake="http://127.0.0.1:$fake_port"
 id_token="aaa.bbb.ccc"
 access_token="ya29.federated-token"
 cat > "$work/fake_google.py" <<'PY'
-import http.server, json, sys
+import http.server, json, sys, urllib.parse
 LOG = sys.argv[2]
+FLAKY = [0]
 class H(http.server.BaseHTTPRequestHandler):
     def send(self, code, body):
         data = json.dumps(body).encode()
@@ -266,7 +281,8 @@ class H(http.server.BaseHTTPRequestHandler):
         if self.path.startswith("/id-token"):
             if self.headers.get("Authorization") != "bearer request-token":
                 return self.send(401, {})
-            if "audience=https%3A%2F%2Fiam.googleapis.com%2Fprojects%2F123" not in self.path:
+            query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+            if query.get("audience") != ["https://iam.googleapis.com/projects/123/locations/global/workloadIdentityPools/github/providers/github"]:
                 return self.send(400, {})
             return self.send(500 if "fail=1" in self.path else 200, {"value": "bad" if "bad=1" in self.path else "aaa.bbb.ccc"})
         if self.path.startswith("/v1/projects/my-project/locations/asia-northeast1/repositories/"):
@@ -279,6 +295,12 @@ class H(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         self.log(body=body)
+        if self.path == "/sts-flaky":
+            FLAKY[0] += 1
+            if FLAKY[0] < 3:
+                return self.send(503, {"error": "unavailable", "error_description": "try later"})
+        if self.path == "/sts-down":
+            return self.send(503, {"error": "unavailable", "error_description": "try later"})
         if self.path == "/sts-denied":
             return self.send(403, {"error": "permission_denied", "error_description": "The caller does not have permission"})
         if body.get("subjectToken") != "aaa.bbb.ccc":
@@ -296,7 +318,7 @@ for _ in $(seq 1 30); do
   sleep 0.2
 done
 auth_env=(WORKLOAD_IDENTITY_PROVIDER="$wif" STS_URL="$fake/sts" ACTIONS_ID_TOKEN_REQUEST_URL="$fake/id-token?api=1"
-  ACTIONS_ID_TOKEN_REQUEST_TOKEN=request-token)
+  ACTIONS_ID_TOKEN_REQUEST_TOKEN=request-token STS_RETRY_DELAY=0)
 
 : > "$work/http.log"
 if run_step auth "${auth_env[@]}" > "$work/auth.log" 2>&1 && [ "$(output access_token)" = "$access_token" ]; then
@@ -360,6 +382,30 @@ if run_step auth "${auth_env[@]}" STS_URL="http://127.0.0.1:1/sts" > /dev/null 2
 else
   pass "auth (google): STS に繋がらなければ失敗する"
 fi
+# STS が一時的に失敗したとき (503) は、3 回まで試す。403 などは試さない
+: > "$work/http.log"
+if run_step auth "${auth_env[@]}" STS_URL="$fake/sts-flaky" > "$work/auth-flaky.log" 2>&1 && [ "$(output access_token)" = "$access_token" ] &&
+  [ "$(jq -c 'select(.method == "POST")' "$work/http.log" | wc -l)" = "3" ]; then
+  pass "auth (google): STS が 503 を 2 回返しても、3 回目で成功する"
+else
+  fail "auth (google): STS の 503 のやり直しが違う: $(cat "$work/auth-flaky.log")"
+fi
+: > "$work/http.log"
+if run_step auth "${auth_env[@]}" STS_URL="$fake/sts-down" > "$work/auth-down.log" 2>&1; then
+  fail "auth (google): STS が 503 を返し続けたのに成功した"
+elif grep -q "HTTP 503" "$work/auth-down.log" && [ "$(jq -c 'select(.method == "POST")' "$work/http.log" | wc -l)" = "3" ]; then
+  pass "auth (google): STS が 503 を返し続けたら、3 回で諦めて失敗する"
+else
+  fail "auth (google): STS が 503 を返し続けたときの動きが違う: $(cat "$work/auth-down.log")"
+fi
+: > "$work/http.log"
+run_step auth "${auth_env[@]}" STS_URL="$fake/sts-denied" > /dev/null 2>&1 || true
+if [ "$(jq -c 'select(.method == "POST")' "$work/http.log" | wc -l)" = "1" ]; then
+  pass "auth (google): STS が 403 を返したときは、やり直さない"
+else
+  fail "auth (google): 403 をやり直した"
+fi
+
 # STS が断ったとき: error を出し、トークンは出さない
 if run_step auth "${auth_env[@]}" STS_URL="$fake/sts-denied" > "$work/sts-fail.log" 2>&1; then
   fail "auth (google): STS が断ったのに成功した"
