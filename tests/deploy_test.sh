@@ -101,6 +101,10 @@ expect_fail "check: service と job の両方は失敗する" run_step check "${
 expect_fail "check: service も job も無いと失敗する" run_step check "${check_env[@]}" SERVICE= JOB=
 expect_fail "check: Cloud Run の名前の形でない service は失敗する" run_step check "${check_env[@]}" SERVICE=API_1
 expect_fail "check: 絶対パスの ignore_file は失敗する" run_step check "${check_env[@]}" IGNORE_FILE=/etc/trivy.yaml
+expect_fail "check: - で始まる ignore_file は失敗する" run_step check "${check_env[@]}" IGNORE_FILE=--config.yaml
+expect_fail "check: .yaml・.yml 以外の ignore_file は失敗する (.trivyignore)" run_step check "${check_env[@]}" IGNORE_FILE=.trivyignore
+expect_fail "check: .txt の ignore_file は失敗する" run_step check "${check_env[@]}" IGNORE_FILE=ignore.txt
+expect_ok "check: .yml の ignore_file を受け付ける" run_step check "${check_env[@]}" IGNORE_FILE=trivy.yml
 expect_fail "check: .. を含む ignore_file は失敗する" run_step check "${check_env[@]}" IGNORE_FILE=../trivy.yaml
 expect_fail "check: environment が空だと失敗する" run_step check "${check_env[@]}" ENVIRONMENT=
 expect_fail "check: SA のメールでない service_account は失敗する" run_step check "${check_env[@]}" SERVICE_ACCOUNT=deploy
@@ -176,6 +180,20 @@ ln -s "$work/outside.yaml" "$ws/.trivyignore.yaml"
 expect_fail "ignore: シンボリックリンクは失敗する" run_ignore
 rm -f "$ws/.trivyignore.yaml"
 
+# 期限は YYYY-MM-DD だけ
+for bad in '"2026-1-31"' '"2026/12/31"' 'tomorrow' '"2026-12-31T00:00:00Z"' '"20261231"'; do
+  printf 'vulnerabilities:\n  - id: X-1\n    statement: 理由\n    expired_at: %s\n' "$bad" > "$ws/.trivyignore.yaml"
+  expect_fail "ignore: 期限が YYYY-MM-DD でない ($bad) と失敗する" run_ignore
+done
+# 先頭は 4 つのキーだけの map
+printf 'unknown:\n  - id: X-1\n    statement: 理由\n    expired_at: 2026-12-31\n' > "$ws/.trivyignore.yaml"
+expect_fail "ignore: 知らないキーは失敗する" run_ignore
+printf -- '- CVE-2024-0001\n- CVE-2024-0002\n' > "$ws/.trivyignore.yaml"
+expect_fail "ignore: 先頭が一覧 (1 行 1 ID) だと失敗する" run_ignore
+printf 'vulnerabilities:\n  - id: X-1\n    statement: 理由\n    expired_at: 2026-12-31\nextra: 1\n' > "$ws/.trivyignore.yaml"
+expect_fail "ignore: 正しいキーに知らないキーが混ざると失敗する" run_ignore
+rm -f "$ws/.trivyignore.yaml"
+
 # ---- Trivy を入れる (trivy) ----
 
 mkdir -p "$work/pkg"
@@ -225,6 +243,12 @@ rm -f "$work/bin/curl"
 cat > "$work/bin/trivy" << FAKE
 #!/usr/bin/env bash
 printf '%s\n' "\$@" > "$work/trivy-args"
+pwd > "$work/trivy-cwd"
+# 渡された --config の中身 (空であること) を記録する
+while [ \$# -gt 0 ]; do
+  if [ "\$1" = "--config" ]; then cat "\$2" > "$work/trivy-config-content"; fi
+  shift
+done
 exit "\${FAKE_TRIVY_EXIT:-0}"
 FAKE
 chmod +x "$work/bin/trivy"
@@ -239,7 +263,13 @@ args=$(tr '\n' ' ' < "$work/trivy-args")
 for want in "image" "--scanners vuln" "--severity CRITICAL,HIGH" "--ignore-unfixed" "--exit-code 1" "--db-repository mirror.gcr.io/aquasec/trivy-db" "$image"; do
   if [[ "$args" == *"$want"* ]]; then pass "scan: 引数に $want がある"; else fail "scan: 引数に $want が無い: $args"; fi
 done
-if [[ "$args" == *"--ignorefile"* ]]; then fail "scan: 設定が無いのに --ignorefile を渡した"; else pass "scan: 設定が無ければ --ignorefile を渡さない"; fi
+# 設定が無くても、Trivy の既定 (作業ディレクトリの .trivyignore・trivy.yaml) に任せず、workflow が作る空のファイルを明示する
+ignorefile=$(grep -xF -A1 -- '--ignorefile' "$work/trivy-args" | tail -1)
+config=$(grep -xF -A1 -- '--config' "$work/trivy-args" | tail -1)
+if [[ "$ignorefile" == /* ]] && [ "$ignorefile" != "/" ]; then pass "scan: 設定が無くても --ignorefile に絶対パスを明示する"; else fail "scan: --ignorefile が絶対パスでない: $ignorefile"; fi
+if [[ "$config" == /* ]] && [ ! -s "$work/trivy-config-content" ]; then pass "scan: --config に空の設定の絶対パスを明示する"; else fail "scan: --config が絶対パスでないか、空でない: $config"; fi
+if [ "$ignorefile" != "$PWD/.trivyignore" ] && [[ "$ignorefile" == "$work"/* ]]; then pass "scan: 設定が無ければ、workflow が作る空のファイルを --ignorefile にする"; else fail "scan: --ignorefile が workflow の外: $ignorefile"; fi
+if [ "$(cat "$work/trivy-cwd")" != "$PWD" ] && [[ "$(cat "$work/trivy-cwd")" == "$work"/* ]]; then pass "scan: checkout でなく、空の作業ディレクトリで動かす"; else fail "scan: 作業ディレクトリが checkout: $(cat "$work/trivy-cwd")"; fi
 if grep -q "$token" "$work/trivy-args"; then fail "scan: パスワード (アクセストークン) を引数に渡した"; else pass "scan: パスワードを引数に渡さない"; fi
 if [ "$(step_field scan env.TRIVY_USERNAME)" = "oauth2accesstoken" ] &&
   [ "$(step_field scan env.TRIVY_PASSWORD)" = '${{ steps.auth.outputs.access_token }}' ]; then
@@ -254,14 +284,15 @@ else
 fi
 
 run_step scan "${scan_env[@]}" IGNORE_FILE=.trivyignore.yaml > /dev/null
-if grep -qxF -- '--ignorefile' "$work/trivy-args" && grep -qxF '.trivyignore.yaml' "$work/trivy-args"; then
-  pass "scan: 設定があれば --ignorefile で渡す"
+if grep -qxF -- '--ignorefile' "$work/trivy-args" && grep -qxF "$PWD/.trivyignore.yaml" "$work/trivy-args"; then
+  pass "scan: 設定があれば、その絶対パスを --ignorefile で渡す"
 else
   fail "scan: --ignorefile が無い: $(tr '\n' ' ' < "$work/trivy-args")"
 fi
 
 # deploy が scan より後ろにあり、if で飛ばさない (scan が失敗したら、後ろの step は動かない)
-if [ "$(yq -r '[.jobs.deploy.steps[].id] | index("scan") < index("deploy")' "$workflow")" = "true" ] &&
+step_ids=$(yq -r '.jobs.deploy.steps[].id' "$workflow" | grep -v '^null$' | tr '\n' ' ')
+if [[ "$step_ids" == *"scan deploy "* ]] &&
   [ "$(step_field deploy if)" = "null" ]; then
   pass "deploy: scan の後ろにあり、if で飛ばさない"
 else
@@ -319,7 +350,7 @@ if [ "$(yq -r '.permissions | length' "$workflow")" = "0" ] &&
 else
   fail "job: 権限が違う"
 fi
-if [ "$(yq -r '.jobs.deploy.steps[] | select(.uses != null and (.uses | startswith("actions/checkout"))) | .with["persist-credentials"]' "$workflow")" = "false" ]; then
+if [ "$(yq -r '.jobs.deploy.steps[] | select(.name == "Checkout") | .with["persist-credentials"]' "$workflow")" = "false" ]; then
   pass "checkout: persist-credentials は false"
 else
   fail "checkout: persist-credentials が false でない"

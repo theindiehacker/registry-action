@@ -114,10 +114,18 @@ jobs:
             echo "::error::service・job には、Cloud Run の名前 (英小文字で始まり、英小文字・数字・- だけ。49 文字まで) を書いてください: ${SERVICE:-$JOB}"
             exit 1
           fi
-          # ignore_file は、リポジトリの中だけ (checkout の外のファイルで、検査から外させない)
-          if [[ "$IGNORE_FILE" == /* || "$IGNORE_FILE" == "~"* || "/$IGNORE_FILE/" == *"/../"* ]]; then
-            echo "::error::ignore_file には、リポジトリの中の相対パス (.. を含まない) を書いてください: $IGNORE_FILE"
-            exit 1
+          # ignore_file は、リポジトリの中だけ (checkout の外のファイルで、検査から外させない)。
+          # - 拡張子は .yaml か .yml だけ (Trivy は拡張子で形を決め、ほかは 1 行 1 ID の平文として読むため、理由と期限の確かめをすり抜ける)
+          # - - で始めない (コマンドのオプションとして読まれないように)
+          if [[ -n "$IGNORE_FILE" ]]; then
+            if [[ "$IGNORE_FILE" == /* || "$IGNORE_FILE" == "~"* || "$IGNORE_FILE" == -* || "/$IGNORE_FILE/" == *"/../"* ]]; then
+              echo "::error::ignore_file には、リポジトリの中の相対パス (.. を含まず、- で始まらない) を書いてください: $IGNORE_FILE"
+              exit 1
+            fi
+            if ! [[ "$IGNORE_FILE" =~ \.ya?ml$ ]]; then
+              echo "::error::ignore_file の拡張子は .yaml か .yml にしてください: $IGNORE_FILE"
+              exit 1
+            fi
           fi
 
       - name: "Checkout"
@@ -141,17 +149,42 @@ jobs:
             echo "::error::$IGNORE_FILE は、シンボリックリンクでない通常のファイルにしてください"
             exit 1
           fi
-          # vulnerabilities・misconfigurations・secrets・licenses のどの項目にも、statement (理由) と expired_at (期限) を要求する
-          missing=$(yq -r '
-            ((.vulnerabilities // [])[] | select((.statement // "") == "" or (.expired_at // "") == "") | "vulnerabilities: " + (.id // "(id なし)")),
-            ((.misconfigurations // [])[] | select((.statement // "") == "" or (.expired_at // "") == "") | "misconfigurations: " + (.id // "(id なし)")),
-            ((.secrets // [])[] | select((.statement // "") == "" or (.expired_at // "") == "") | "secrets: " + (.id // "(id なし)")),
-            ((.licenses // [])[] | select((.statement // "") == "" or (.expired_at // "") == "") | "licenses: " + (.id // "(id なし)"))
-          ' "$IGNORE_FILE")
-          if [ -n "$missing" ]; then
-            while IFS= read -r item; do
-              echo "::error file=$IGNORE_FILE::検査から外す項目には、statement (理由) と expired_at (期限。YYYY-MM-DD) が要ります: $item"
-            done <<< "$missing"
+          # 先頭が、vulnerabilities・misconfigurations・secrets・licenses だけの map であること (ほかのキーは、Trivy が読んでも、ここで確かめられない)
+          if ! keys=$(yq -r 'keys | .[]' "$IGNORE_FILE"); then
+            echo "::error file=$IGNORE_FILE::YAML の map (vulnerabilities・misconfigurations・secrets・licenses) として読めません"
+            exit 1
+          fi
+          while IFS= read -r key; do
+            case "$key" in
+              vulnerabilities | misconfigurations | secrets | licenses | "") ;;
+              *)
+                echo "::error file=$IGNORE_FILE::使えないキーです (vulnerabilities・misconfigurations・secrets・licenses だけ): $key"
+                exit 1
+                ;;
+            esac
+          done <<< "$keys"
+          # どの項目にも、statement (理由) と expired_at (期限。YYYY-MM-DD) を要求する。
+          # 1 項目 1 行 "<section>|<statement の長さ>|<expired_at の長さ>|<expired_at>|<id>" にして、bash で確かめる
+          # (yq は python 版と mikefarah 版の両方で動く書き方にする)
+          if ! items=$(yq -r '
+            (.vulnerabilities[]? | select(. != null) | "vulnerabilities|\(.statement | length)|\(.expired_at | length)|\(.expired_at)|\(.id)"),
+            (.misconfigurations[]? | select(. != null) | "misconfigurations|\(.statement | length)|\(.expired_at | length)|\(.expired_at)|\(.id)"),
+            (.secrets[]? | select(. != null) | "secrets|\(.statement | length)|\(.expired_at | length)|\(.expired_at)|\(.id)"),
+            (.licenses[]? | select(. != null) | "licenses|\(.statement | length)|\(.expired_at | length)|\(.expired_at)|\(.id)")
+          ' "$IGNORE_FILE"); then
+            echo "::error file=$IGNORE_FILE::各項目は、YAML の map の一覧にしてください"
+            exit 1
+          fi
+          invalid=0
+          while IFS='|' read -r section statement_length expired_length expired_at id; do
+            # mikefarah 版の yq は、空の一覧からも、中身の空の行を 1 つ返すことがあるため飛ばす (本物の項目は、statement の長さが数字で入る)
+            if [ -z "$section" ] || [ -z "$statement_length" ]; then continue; fi
+            if [ "$statement_length" = "0" ] || [ "$expired_length" != "10" ] || ! [[ "$expired_at" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]; then
+              echo "::error file=$IGNORE_FILE::検査から外す項目には、statement (理由) と expired_at (期限。YYYY-MM-DD) が要ります: $section: $id"
+              invalid=1
+            fi
+          done <<< "$items"
+          if [ "$invalid" = "1" ]; then
             exit 1
           fi
           echo "file=$IGNORE_FILE" >> "$GITHUB_OUTPUT"
@@ -195,11 +228,19 @@ jobs:
           TRIVY_USERNAME: oauth2accesstoken
           TRIVY_PASSWORD: ${{ steps.auth.outputs.access_token }}
         run: |
-          args=(image --scanners vuln --severity CRITICAL,HIGH --ignore-unfixed --exit-code 1 --db-repository mirror.gcr.io/aquasec/trivy-db)
+          # Trivy は、作業ディレクトリの .trivyignore (理由も期限も無い) と trivy.yaml (skip・ignore の設定) を、何も指定しないと読む。
+          # 呼び出し元のリポジトリの checkout で動かさず、空の作業ディレクトリと、この workflow が作る空の設定を、絶対パスで明示する
+          trivy_dir=$(mktemp -d "$RUNNER_TEMP/trivy-run-XXXXXX")
+          : > "$trivy_dir/trivy.yaml"
           if [ -n "$IGNORE_FILE" ]; then
-            args+=(--ignorefile "$IGNORE_FILE")
+            ignore_path="$PWD/$IGNORE_FILE"
+          else
+            ignore_path="$trivy_dir/ignore.yaml"
+            : > "$ignore_path"
           fi
-          trivy "${args[@]}" "$IMAGE"
+          cd "$trivy_dir"
+          trivy --config "$trivy_dir/trivy.yaml" image --scanners vuln --severity CRITICAL,HIGH --ignore-unfixed --exit-code 1 \
+            --db-repository mirror.gcr.io/aquasec/trivy-db --ignorefile "$ignore_path" "$IMAGE"
 
       # 検査した digest のまま更新する。gcloud には、認証情報のファイルではなく、アクセストークンを環境変数で渡す
       - name: "Cloud Run にデプロイする"
