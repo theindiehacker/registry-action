@@ -242,11 +242,13 @@ jobs:
           # Trivy は、置き場のホストごとに docker の設定から認証情報を引く
           registry_host="${IMAGE%%/*}"
           docker_config=$(mktemp -d "$RUNNER_TEMP/trivy-docker-XXXXXX")
-          trap 'rm -rf "$docker_config"' EXIT
+          trivy_dir=""
+          trap 'rm -rf "$docker_config" "$trivy_dir"' EXIT
           chmod 700 "$docker_config"
           umask 077
           auth=$(printf '%s' "oauth2accesstoken:$ACCESS_TOKEN" | base64 | tr -d '\n')
-          jq -n --arg host "$registry_host" --arg auth "$auth" '{auths: {($host): {auth: $auth}}}' > "$docker_config/config.json"
+          # base64 はトークンそのものなので、jq の引数には渡さず、jq の環境変数だけで渡す (trivy の環境には入らない)
+          AUTH="$auth" jq -n --arg host "$registry_host" '{auths: {($host): {auth: env.AUTH}}}' > "$docker_config/config.json"
           chmod 600 "$docker_config/config.json"
           unset auth ACCESS_TOKEN
           export DOCKER_CONFIG="$docker_config"

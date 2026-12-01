@@ -279,11 +279,19 @@ exit "\${FAKE_TRIVY_EXIT:-0}"
 FAKE
 chmod +x "$work/bin/trivy"
 token="ya29.secret-access-token"
+# トークンと、その base64 (認証情報そのもの) が、どのコマンドの引数にも出ないことを確かめるため、jq・base64・tr・chmod・mktemp・rm を、引数を記録する包みにする
+token_b64=$(printf '%s' "oauth2accesstoken:$token" | base64 | tr -d '\n')
+for cmd in jq base64 tr chmod mktemp rm; do
+  real=$(command -v "$cmd")
+  printf '#!/usr/bin/env bash\nprintf "%%s\\n" "$@" >> "%s/argv-log"\nexec "%s" "$@"\n' "$work" "$real" > "$work/bin/$cmd"
+  chmod +x "$work/bin/$cmd"
+done
 scan_env=(IMAGE="$image" IGNORE_FILE= ACCESS_TOKEN="$token")
 
 expect_ok "scan: trivy が 0 を返せば通る" run_step scan "${scan_env[@]}" FAKE_TRIVY_EXIT=0
 expect_fail "scan: trivy が 1 を返すと失敗する" run_step scan "${scan_env[@]}" FAKE_TRIVY_EXIT=1
 
+: > "$work/argv-log"
 run_step scan "${scan_env[@]}" > /dev/null
 args=$(tr '\n' ' ' < "$work/trivy-args")
 for want in "image" "--scanners vuln" "--severity CRITICAL,HIGH" "--ignore-unfixed" "--exit-code 1" "--db-repository mirror.gcr.io/aquasec/trivy-db" "--java-db-repository mirror.gcr.io/aquasec/trivy-java-db" "$image"; do
@@ -316,6 +324,7 @@ fi
 if [ -n "$docker_config" ] && [[ "$docker_config" == "$work"/* ]]; then pass "scan: DOCKER_CONFIG は RUNNER_TEMP の下 (checkout の外)"; else fail "scan: DOCKER_CONFIG の場所が違う: $docker_config"; fi
 if [ "$(cat "$work/trivy-docker-config-dirmode")" = "700" ] && [ "$(cat "$work/trivy-docker-config-filemode")" = "600" ]; then pass "scan: 設定のディレクトリは 0700・ファイルは 0600"; else fail "scan: モードが違う: $(cat "$work/trivy-docker-config-dirmode") $(cat "$work/trivy-docker-config-filemode")"; fi
 if [ ! -s "$work/trivy-env-creds" ]; then pass "scan: Trivy の環境に TRIVY_USERNAME・TRIVY_PASSWORD・ACCESS_TOKEN が無い"; else fail "scan: Trivy の環境に認証情報がある: $(cut -d= -f1 "$work/trivy-env-creds" | tr '\n' ' ')"; fi
+if [ -s "$work/argv-log" ] && ! grep -qF -e "$token" -e "$token_b64" "$work/argv-log"; then pass "scan: トークンも、その base64 も、どのコマンドの引数にも出ない"; else fail "scan: 引数にトークンか base64 が出た (または記録が空)"; fi
 if [ -n "$docker_config" ] && [ ! -e "$docker_config" ]; then pass "scan: 一時の docker の設定は、step の後に消える"; else fail "scan: 一時の docker の設定が残っている: $docker_config"; fi
 run_step scan "${scan_env[@]}" FAKE_TRIVY_EXIT=1 > /dev/null 2>&1 || true
 docker_config=$(cat "$work/trivy-docker-config")
