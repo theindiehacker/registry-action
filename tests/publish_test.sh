@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # publish.yml (イメージの publish の reusable workflow) の step を抜き出し、ローカルの registry (registry:2) で動かして確かめる。
-# Google Cloud の認証 (WIF) と AWS の認証 (OIDC で IAM ロールを借りる) は確かめない (本物のクラウドが要るため)。
+# Google Cloud の認証 (ID トークン → STS) と置き場の確かめは、偽の HTTP サーバーで確かめる。AWS の認証 (OIDC で IAM ロールを借りる) は確かめない (本物のクラウドが要るため)。
 # docker login は、ローカルの registry と、偽の aws コマンドで確かめる。
-# 要るもの: docker・jq・yq (jq の書き方が通るもの)・curl。使い方: bash tests/publish_test.sh
+# 要るもの: docker・jq・yq (python の yq でも mikefarah の yq v4 でも通る書き方)・curl・python3。使い方: bash tests/publish_test.sh
 set -euo pipefail
 
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -63,20 +63,20 @@ fail() {
 
 # ---- 入力の検査 (check) ----
 
-check_env=(IMAGE=sample VERSION=v1.0.0 REPOSITORY=asia-northeast1-docker.pkg.dev/my-project/apps CONTEXT=. FILE=
-  CLOUD=google WORKLOAD_IDENTITY_PROVIDER=projects/123/locations/global/workloadIdentityPools/github/providers/github
-  SERVICE_ACCOUNT=image-publish@my-project.iam.gserviceaccount.com AWS_ROLE_ARN= ANNOTATIONS=)
+wif=projects/123/locations/global/workloadIdentityPools/github/providers/github
+check_env=(IMAGE=sample VERSION=v1.0.0 REPOSITORY=asia-northeast1-docker.pkg.dev/my-project REPOSITORY_ID=424242 CONTEXT=. FILE=
+  CLOUD=google WORKLOAD_IDENTITY_PROVIDER="$wif" AWS_ROLE_ARN= ANNOTATIONS=)
 ecr=123456789012.dkr.ecr.ap-northeast-1.amazonaws.com
-aws_env=(IMAGE=sample VERSION=v1.0.0 REPOSITORY="$ecr/apps" CONTEXT=. FILE=
-  CLOUD=aws WORKLOAD_IDENTITY_PROVIDER= SERVICE_ACCOUNT= AWS_ROLE_ARN=arn:aws:iam::123456789012:role/image-publish)
+aws_env=(IMAGE=sample VERSION=v1.0.0 REPOSITORY="$ecr/apps" REPOSITORY_ID=424242 CONTEXT=. FILE=
+  CLOUD=aws WORKLOAD_IDENTITY_PROVIDER= AWS_ROLE_ARN=arn:aws:iam::123456789012:role/image-publish)
 
 # 今の呼び出し元 (cloud を書かない) を変えない
 if [ "$(yq -r '.on.workflow_call.inputs.cloud.default' "$workflow")" = "google" ] &&
   [ "$(yq -r '.on.workflow_call.inputs.workload_identity_provider.required' "$workflow")" = "false" ] &&
-  [ "$(yq -r '.on.workflow_call.inputs.service_account.required' "$workflow")" = "false" ] &&
+  [ "$(yq -r '.on.workflow_call.inputs.service_account' "$workflow")" = "null" ] &&
   [ "$(yq -r '.on.workflow_call.inputs.aws_role_arn.required' "$workflow")" = "false" ] &&
   [ "$(step_field check env.CLOUD)" = '${{ inputs.cloud }}' ]; then
-  pass "inputs: cloud の既定は google で、クラウドごとの入力は check で確かめる"
+  pass "inputs: cloud の既定は google で、クラウドごとの入力は check で確かめる。service_account の入力は無い"
 else
   fail "inputs: cloud の既定か、クラウドごとの入力の required が違う"
 fi
@@ -89,9 +89,10 @@ fi
 
 if run_step check "${check_env[@]}" > /dev/null; then
   if [ "$(output host)" = "asia-northeast1-docker.pkg.dev" ] &&
-    [ "$(output image)" = "asia-northeast1-docker.pkg.dev/my-project/apps/sample" ] &&
-    [ "$(output path)" = "my-project/apps/sample" ]; then
-    pass "check: 正しい入力から、ホスト・イメージ・パスを出す"
+    [ "$(output image)" = "asia-northeast1-docker.pkg.dev/my-project/repo-424242/sample" ] &&
+    [ "$(output path)" = "my-project/repo-424242/sample" ] &&
+    [ "$(output location)" = "asia-northeast1" ] && [ "$(output project)" = "my-project" ] && [ "$(output store)" = "repo-424242" ]; then
+    pass "check: 正しい入力から、ホスト・イメージ (repo-<リポジトリの番号> の置き場)・パス・置き場の場所を出す"
   else
     fail "check: 出力が違う: $(cat "$work/output")"
   fi
@@ -99,8 +100,7 @@ else
   fail "check: 正しい入力を断った"
 fi
 
-if run_step check IMAGE=Sample VERSION=v1.0.0 REPOSITORY=asia-northeast1-docker.pkg.dev/my-project/apps > /dev/null 2>&1 &&
-  [ "$(output image)" = "asia-northeast1-docker.pkg.dev/my-project/apps/sample" ]; then
+if run_step check "${check_env[@]}" IMAGE=Sample > /dev/null 2>&1; then
   fail "check: 大文字のイメージ名を受け付けた"
 else
   pass "check: 大文字のイメージ名を断る"
@@ -116,8 +116,13 @@ for bad in \
   "VERSION=v1/2" \
   "REPOSITORY=docker.io/library" \
   "REPOSITORY=https://asia-northeast1-docker.pkg.dev/my-project/apps" \
-  "REPOSITORY=asia-northeast1-docker.pkg.dev/my-project" \
+  "REPOSITORY=asia-northeast1-docker.pkg.dev" \
+  "REPOSITORY=asia-northeast1-docker.pkg.dev/my-project/" \
+  "REPOSITORY=asia-northeast1-docker.pkg.dev/my-project/apps" \
   "REPOSITORY=asia-northeast1-docker.pkg.dev/my-project/apps/sample" \
+  "REPOSITORY_ID=" \
+  "REPOSITORY_ID=abc" \
+  "WORKLOAD_IDENTITY_PROVIDER=my-provider" \
   "CONTEXT=/home/runner" \
   "CONTEXT=.." \
   "CONTEXT=app/../.." \
@@ -127,7 +132,6 @@ for bad in \
   "CLOUD=" \
   "CLOUD=azure" \
   "WORKLOAD_IDENTITY_PROVIDER=" \
-  "SERVICE_ACCOUNT=" \
   "REPOSITORY=$ecr/apps"; do
   if run_step check "${check_env[@]}" "$bad" > /dev/null 2>&1; then
     fail "check: $bad を受け付けた"
@@ -135,6 +139,15 @@ for bad in \
     pass "check: $bad を断る"
   fi
 done
+
+# v5 の形 (リポジトリまで書く) は、置き場の形を案内して失敗する
+if run_step check "${check_env[@]}" REPOSITORY=asia-northeast1-docker.pkg.dev/my-project/apps > "$work/v5.log" 2>&1; then
+  fail "check: v5 の形の repository を受け付けた"
+elif grep -q "IMAGE_REGISTRY" "$work/v5.log" && grep -q "repo-<リポジトリの番号>" "$work/v5.log"; then
+  pass "check: v5 の形の repository は、置き場の形 (IMAGE_REGISTRY) を案内して失敗する"
+else
+  fail "check: v5 の形のときの案内が無い: $(cat "$work/v5.log")"
+fi
 
 # ---- annotation の入力の検査 (check) ----
 
@@ -214,12 +227,189 @@ for bad in \
   fi
 done
 
-# ---- クラウドの認証 (auth・aws-auth) ----
+# ---- クラウドの認証 (auth・store・aws-auth) ----
 
-if [ "$(step_if auth)" = "inputs.cloud == 'google'" ] && [ "$(step_if aws-auth)" = "inputs.cloud == 'aws'" ]; then
-  pass "auth: Google Cloud と AWS の認証は、選んだクラウドのほうだけ動く"
+if [ "$(step_if auth)" = "inputs.cloud == 'google'" ] && [ "$(step_if store)" = "inputs.cloud == 'google'" ] &&
+  [ "$(step_if aws-auth)" = "inputs.cloud == 'aws'" ]; then
+  pass "auth: Google Cloud の認証・置き場の確かめと AWS の認証は、選んだクラウドのほうだけ動く"
 else
-  fail "auth: if が違う: $(step_if auth) / $(step_if aws-auth)"
+  fail "auth: if が違う: $(step_if auth) / $(step_if store) / $(step_if aws-auth)"
+fi
+
+if [ "$(yq -r '.jobs.publish.steps[] | select(.uses != null) | .uses' "$workflow" | grep -c 'google-github-actions/auth')" = "0" ]; then
+  pass "auth: google-github-actions/auth を使わない (SA を借りず、認証情報のファイルも置かない)"
+else
+  fail "auth: google-github-actions/auth を使っている"
+fi
+
+# 偽の GitHub (ID トークン)・STS・Artifact Registry の HTTP サーバー。受けた要求は $work/http.log に 1 行ずつ残す
+fake_port=$((port + 2))
+fake="http://127.0.0.1:$fake_port"
+id_token="aaa.bbb.ccc"
+access_token="ya29.federated-token"
+cat > "$work/fake_google.py" <<'PY'
+import http.server, json, sys
+LOG = sys.argv[2]
+class H(http.server.BaseHTTPRequestHandler):
+    def send(self, code, body):
+        data = json.dumps(body).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+    def log(self, **kw):
+        with open(LOG, "a") as f:
+            f.write(json.dumps(dict(method=self.command, path=self.path, auth=self.headers.get("Authorization"), **kw)) + "\n")
+    def do_GET(self):
+        self.log()
+        if self.path.startswith("/id-token"):
+            if self.headers.get("Authorization") != "bearer request-token":
+                return self.send(401, {})
+            if "audience=https%3A%2F%2Fiam.googleapis.com%2Fprojects%2F123" not in self.path:
+                return self.send(400, {})
+            return self.send(500 if "fail=1" in self.path else 200, {"value": "bad" if "bad=1" in self.path else "aaa.bbb.ccc"})
+        if self.path.startswith("/v1/projects/my-project/locations/asia-northeast1/repositories/"):
+            name = self.path.rsplit("/", 1)[1]
+            code = {"repo-424242": 200, "repo-404": 404, "repo-403": 403, "repo-500": 500}.get(name, 404)
+            if self.headers.get("Authorization") != "Bearer ya29.federated-token":
+                code = 401
+            return self.send(code, {"name": name})
+        self.send(404, {})
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        self.log(body=body)
+        if self.path == "/sts-denied":
+            return self.send(403, {"error": "permission_denied", "error_description": "The caller does not have permission"})
+        if body.get("subjectToken") != "aaa.bbb.ccc":
+            return self.send(400, {"error": "invalid_grant", "error_description": "Invalid subject token"})
+        self.send(200, {"access_token": "ya29.federated-token", "token_type": "Bearer", "expires_in": 3599})
+    def log_message(self, *args):
+        pass
+http.server.HTTPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()
+PY
+python3 "$work/fake_google.py" "$fake_port" "$work/http.log" &
+fake_google=$!
+trap 'kill "$fake_google" 2> /dev/null || true; cleanup' EXIT
+for _ in $(seq 1 30); do
+  curl -sS "$fake/" > /dev/null 2>&1 && break
+  sleep 0.2
+done
+auth_env=(WORKLOAD_IDENTITY_PROVIDER="$wif" STS_URL="$fake/sts" ACTIONS_ID_TOKEN_REQUEST_URL="$fake/id-token?api=1"
+  ACTIONS_ID_TOKEN_REQUEST_TOKEN=request-token)
+
+: > "$work/http.log"
+if run_step auth "${auth_env[@]}" > "$work/auth.log" 2>&1 && [ "$(output access_token)" = "$access_token" ]; then
+  pass "auth (google): ID トークンを STS で替えて、アクセストークンを出す"
+else
+  fail "auth (google): アクセストークンを出せない: $(cat "$work/auth.log")"
+fi
+sts=$(jq -c 'select(.method == "POST")' "$work/http.log")
+if [ "$(jq -r '.body.grantType' <<< "$sts")" = "urn:ietf:params:oauth:grant-type:token-exchange" ] &&
+  [ "$(jq -r '.body.requestedTokenType' <<< "$sts")" = "urn:ietf:params:oauth:token-type:access_token" ] &&
+  [ "$(jq -r '.body.subjectTokenType' <<< "$sts")" = "urn:ietf:params:oauth:token-type:jwt" ] &&
+  [ "$(jq -r '.body.scope' <<< "$sts")" = "https://www.googleapis.com/auth/cloud-platform" ] &&
+  [ "$(jq -r '.body.audience' <<< "$sts")" = "//iam.googleapis.com/$wif" ] &&
+  [ "$(jq -r '.body.subjectToken' <<< "$sts")" = "$id_token" ] &&
+  [ "$(jq -r '.path' <<< "$sts")" = "/sts" ]; then
+  pass "auth (google): STS に、token-exchange・access_token・jwt・cloud-platform の scope・WIF の audience・ID トークンを送る"
+else
+  fail "auth (google): STS への要求が違う: $sts"
+fi
+if jq -e 'select(.method == "GET" and .auth == "bearer request-token")' "$work/http.log" > /dev/null; then
+  pass "auth (google): ID トークンを、audience https://iam.googleapis.com/<プロバイダー> で、リクエストのトークンを付けて取る"
+else
+  fail "auth (google): ID トークンの要求が違う: $(cat "$work/http.log")"
+fi
+for token in request-token "$id_token" "$access_token"; do
+  if grep -qxF "::add-mask::$token" "$work/auth.log"; then
+    pass "auth (google): $token を add-mask する"
+  else
+    fail "auth (google): $token を add-mask していない: $(cat "$work/auth.log")"
+  fi
+done
+# mask してから使う (mask より前にトークンを出さない)
+if [ "$(grep -n -m1 -F 'add-mask::request-token' "$work/auth.log" | cut -d: -f1)" = "1" ]; then
+  pass "auth (google): リクエストのトークンは、使う前に mask する"
+else
+  fail "auth (google): add-mask の順が違う: $(cat "$work/auth.log")"
+fi
+if ! grep -F -e "$id_token" -e "$access_token" "$work/auth.log" | grep -vq 'add-mask'; then
+  pass "auth (google): トークンを、mask する行のほかに出さない"
+else
+  fail "auth (google): トークンをログに出した: $(cat "$work/auth.log")"
+fi
+
+if run_step auth "${auth_env[@]}" ACTIONS_ID_TOKEN_REQUEST_URL= > /dev/null 2>&1; then
+  fail "auth (google): id-token: write が無い (リクエストの URL が無い) のに成功した"
+else
+  pass "auth (google): id-token: write が無ければ失敗する"
+fi
+if run_step auth "${auth_env[@]}" ACTIONS_ID_TOKEN_REQUEST_URL="$fake/id-token?fail=1" > /dev/null 2>&1; then
+  fail "auth (google): ID トークンを取れないのに成功した"
+else
+  pass "auth (google): ID トークンを取れなければ失敗する"
+fi
+if run_step auth "${auth_env[@]}" ACTIONS_ID_TOKEN_REQUEST_URL="$fake/id-token?bad=1" > /dev/null 2>&1; then
+  fail "auth (google): JWT の形でない ID トークンで成功した"
+else
+  pass "auth (google): JWT の形でない ID トークンは断る"
+fi
+if run_step auth "${auth_env[@]}" STS_URL="http://127.0.0.1:1/sts" > /dev/null 2>&1; then
+  fail "auth (google): STS に繋がらないのに成功した"
+else
+  pass "auth (google): STS に繋がらなければ失敗する"
+fi
+# STS が断ったとき: error を出し、トークンは出さない
+if run_step auth "${auth_env[@]}" STS_URL="$fake/sts-denied" > "$work/sts-fail.log" 2>&1; then
+  fail "auth (google): STS が断ったのに成功した"
+elif grep -q "permission_denied: The caller does not have permission" "$work/sts-fail.log" && grep -q "HTTP 403" "$work/sts-fail.log" &&
+  ! grep -F -e "$access_token" "$work/sts-fail.log" | grep -vq 'add-mask' && [ -z "$(output access_token)" ]; then
+  pass "auth (google): STS が断ったら、応答の error を出して失敗する (トークンは出さない)"
+else
+  fail "auth (google): STS が断ったときの出力が違う: $(cat "$work/sts-fail.log")"
+fi
+
+store_env=(TOKEN="$access_token" AR_API="$fake" PROJECT=my-project LOCATION=asia-northeast1 GITHUB_REPOSITORY=theindiehacker/example)
+if run_step store "${store_env[@]}" STORE=repo-424242 > /dev/null 2>&1; then
+  pass "store: 置き場があれば (200) 続ける"
+else
+  fail "store: 置き場があるのに失敗した"
+fi
+if jq -e 'select(.path == "/v1/projects/my-project/locations/asia-northeast1/repositories/repo-424242" and .auth == "Bearer ya29.federated-token")' "$work/http.log" > /dev/null; then
+  pass "store: Artifact Registry の API で、repo-<番号> を、アクセストークン付きで読む"
+else
+  fail "store: 要求が違う: $(tail -3 "$work/http.log")"
+fi
+for code in 404 403; do
+  if run_step store "${store_env[@]}" STORE=repo-$code > "$work/store.log" 2>&1; then
+    fail "store: 置き場が $code なのに成功した"
+  elif grep -q "管理画面の「イメージ」" "$work/store.log" && grep -q "theindiehacker/example" "$work/store.log" &&
+    grep -q "保護したタグ" "$work/store.log"; then
+    pass "store: $code なら、管理画面で置き場を作るよう案内して失敗する"
+  else
+    fail "store: $code のときの案内が違う: $(cat "$work/store.log")"
+  fi
+done
+if run_step store "${store_env[@]}" STORE=repo-500 > "$work/store.log" 2>&1; then
+  fail "store: 500 なのに成功した"
+elif grep -q "確かめられません (HTTP 500)" "$work/store.log"; then
+  pass "store: ほかの応答 (500) は、確かめられないとして失敗する"
+else
+  fail "store: 500 のときの案内が違う: $(cat "$work/store.log")"
+fi
+if run_step store "${store_env[@]}" STORE=repo-424242 AR_API=http://127.0.0.1:1 > /dev/null 2>&1; then
+  fail "store: 繋がらないのに成功した"
+else
+  pass "store: Artifact Registry に繋がらなければ失敗する"
+fi
+
+# 置き場の確かめは、ビルドと同じタグの確かめより前に動く
+order=$(yq -r '.jobs.publish.steps[].id' "$workflow" | tr '\n' ' ')
+if [[ "$order" == *"auth store aws-auth login exists"* ]] && [[ "$order" == *"exists checkout"* ]]; then
+  pass "store: 認証の後、タグの確かめ・ビルドより前に動く"
+else
+  fail "store: step の順が違う: $order"
 fi
 
 if [[ "$(step_field aws-auth uses)" =~ ^aws-actions/configure-aws-credentials@[0-9a-f]{40}$ ]] &&

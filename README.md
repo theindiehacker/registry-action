@@ -154,7 +154,9 @@ module "network" {
 
 ### Google Cloud (Artifact Registry)
 
-[registry](https://github.com/theindiehacker/registry.theindiehacker.io) の bootstrap が作る Docker リポジトリ `dist` に push します。認証は WIF です。
+[registry](https://github.com/theindiehacker/registry.theindiehacker.io) が作る、リポジトリごとの置き場 `repo-<リポジトリの番号>` (Artifact Registry の Docker リポジトリ) に push します。SA は要りません。GitHub の ID トークンを、WIF のトークン (STS) に替えて、置き場に直接 push します。
+
+置き場は、registry の管理画面の「イメージ」で、このリポジトリの分を先に作っておきます。無いときは、ビルドする前に、そう案内して失敗します。
 
 ```yaml
 # 呼び出し元のリポジトリの .github/workflows/publish.yml
@@ -183,21 +185,20 @@ jobs:
     permissions:
       contents: read
       id-token: write  # WIF に要る
-    uses: theindiehacker/registry-action/.github/workflows/publish.yml@<タグ>  # SHA では借りられない (下の注意)
+    uses: theindiehacker/registry-action/.github/workflows/publish.yml@v6.0.0  # SHA では借りられない (下の注意)
     with:
       image: ${{ matrix.image }}
       version: ${{ inputs.version }}
       context: .
       file: docker/Dockerfile
       target: ${{ matrix.target }}
-      repository: ${{ vars.IMAGE_REPOSITORY }}
+      repository: ${{ vars.IMAGE_REGISTRY }}  # <リージョン>-docker.pkg.dev/<プロジェクト>
       workload_identity_provider: ${{ vars.WIF_PROVIDER_NAME }}
-      service_account: ${{ vars.IMAGE_SERVICE_ACCOUNT_EMAIL }}
 ```
 
 ### AWS (ECR)
 
-`cloud: aws` にすると、GitHub の OIDC で push の IAM ロールを借りて、ECR に push します。上の例の `with` のうち、`repository` から下を次に替えます (呼び出し元のジョブの `permissions` は同じです)。
+`cloud: aws` にすると、GitHub の OIDC で push の IAM ロールを借りて、ECR に push します。上の例の `with` を次に替えます (呼び出し元のジョブの `permissions` は同じです)。
 
 ```yaml
     with:
@@ -226,24 +227,25 @@ jobs:
 | `file` | `<context>/Dockerfile` | Dockerfile のパス (リポジトリの根から) |
 | `target` | 最後のステージ | Dockerfile の target |
 | `cloud` | `google` | push 先のクラウド (`google` か `aws`) |
-| `repository` | (必須) | push 先。`google` は `<リージョン>-docker.pkg.dev/<プロジェクト>/<リポジトリ>`、`aws` は `<アカウント>.dkr.ecr.<リージョン>.amazonaws.com[/<接頭辞>]` |
+| `repository` | (必須) | push 先。`google` は `<リージョン>-docker.pkg.dev/<プロジェクト>` (イメージは `<repository>/repo-<リポジトリの番号>/<image>`)、`aws` は `<アカウント>.dkr.ecr.<リージョン>.amazonaws.com[/<接頭辞>]` |
 | `workload_identity_provider` | (`google` で必須) | WIF のプロバイダー |
-| `service_account` | (`google` で必須) | push の SA |
 | `aws_role_arn` | (`aws` で必須) | push の IAM ロールの ARN |
 | `annotations` | なし | manifest に付ける OCI の annotation。1 行に 1 つ `key=value` (下の「annotation」) |
 
 | 出力 | 説明 |
 |---|---|
 | `digest` | イメージの digest (`sha256:…`) |
-| `image` | digest で指定したイメージ (`<repository>/<image>@sha256:…`)。そのまま `docker pull` できます |
+| `image` | digest で指定したイメージ (`google` は `<repository>/repo-<リポジトリの番号>/<image>@sha256:…`、`aws` は `<repository>/<image>@sha256:…`)。そのまま `docker pull` できます |
 | `pushed` | push したら `true`、同じタグが既にあってスキップしたら `false` |
 
-- **設定の値 (Google Cloud)**: `repository`・`workload_identity_provider`・`service_account` は、registry の bootstrap の出力 `image_publish` (`IMAGE_REPOSITORY`・`WIF_PROVIDER_NAME`・`IMAGE_SERVICE_ACCOUNT_EMAIL`) です。組織の Actions の変数 (Variables) に入れておくと、どのリポジトリからも `vars` で使えます。
-- **タグか main で指定する**: registry が push の SA・IAM ロールを貸すのは、この workflow を `@refs/heads/main` か `@refs/tags/*` で使ったジョブ (ID トークンの `job_workflow_ref`) だけです。SHA で指定すると `job_workflow_ref` が `@<SHA>` になり、認証で断られます。タグはリリースのワークフローだけが作り、作り直しません。
+- **設定の値 (Google Cloud)**: `repository`・`workload_identity_provider` は、registry の bootstrap の出力 `image_publish` (`IMAGE_REGISTRY`・`WIF_PROVIDER_NAME`) です。組織の Actions の変数 (Variables) に入れておくと、どのリポジトリからも `vars` で使えます。
+- **タグか main で指定する**: registry が WIF のトークン・IAM ロールを貸すのは、この workflow を `@refs/heads/main` か `@refs/tags/*` で使ったジョブ (ID トークンの `job_workflow_ref`) だけです。SHA で指定すると `job_workflow_ref` が `@<SHA>` になり、認証で断られます。タグはリリースのワークフローだけが作り、作り直しません。
 - **やり直せる**: 同じタグが既にあれば、ビルドせずに、そのイメージの digest を出して成功します。matrix の一部が失敗したときは、同じ版でもう一度実行します。中身を変えるときは、次の版で publish します (タグは付け替えられません)。
 - **matrix の出力**: matrix のジョブの出力は 1 つにまとまるため、イメージごとの digest は、各ジョブの Summary (`docker pull <イメージ>@sha256:…`) で見ます。
-- **push できるジョブ (Google Cloud)**: 設定した組織のリポジトリなら、どのブランチから呼んでも push できます (ID トークンに、呼び出し元のデフォルトブランチを示すクレームが無いため)。版のイメージは、デフォルトブランチかタグから publish してください。自分の workflow で直接 push するジョブは、SA を借りられません。AWS は、上の「push できるジョブ」のとおりです。
-- **イメージ名は早い者勝ち**: イメージ名は、呼び出し元のリポジトリに結び付けません (組織の中は信頼します。モジュールの上げ方と同じです)。組織のどのリポジトリからでも、まだ無いイメージ名・タグを先に push できます。一度 push したタグは付け替えられず、ほかのリポジトリからも上書きできません。イメージ名は、リポジトリの名前を含めるなどして、ぶつからないようにしてください。
+- **push できるジョブ (Google Cloud)**: push の権限は、ジョブを呼んだリポジトリの置き場にだけ付きます。付くのは、そのリポジトリの main か保護したタグから、`push`・`workflow_dispatch`・`release` でこの workflow を呼んだジョブだけです。ほかのブランチ・pull request・ほかのイベントや、自分の workflow で直接 push するジョブは、置き場に書けません。ほかのリポジトリの置き場にも書けません (イメージ名がぶつかる心配はありません)。AWS は、上の「push できるジョブ」のとおりです。
+- **置き場の確かめ**: ビルドの前に、Artifact Registry の API で `repo-<リポジトリの番号>` を読みます。読めない (404・403) ときは、registry の管理画面の「イメージ」で置き場を作るか、main か保護したタグから呼んでいるかを確かめるよう案内して失敗します。
+- **トークン**: ID トークンと WIF のトークンは、ログに出さず (mask)、ファイルにも置きません。WIF のトークンは、ログインの step にだけ渡します。
+- **v5 から v6 へ**: `service_account` の入力はなくなりました。`repository` は、リポジトリまで書く形 (`<リージョン>-docker.pkg.dev/<プロジェクト>/<リポジトリ>`) から、`image_publish` の `IMAGE_REGISTRY` (`<リージョン>-docker.pkg.dev/<プロジェクト>`) に変わり、v5 の形のままだと、置き場の形を案内して失敗します。イメージの置き場も、`dist` から `repo-<リポジトリの番号>` に変わります (出力 `image` の形も同じく変わるので、`docker pull` の先を使っている側も直します)。`dist` に push し続けるときは、v5 のままにします。
 - **annotation**: `annotations` を渡すと、`docker-container` のビルダーで、manifest に annotation を付け、provenance を付けずに 1 枚の manifest で push します ([App Lifecycle Manager の雛形](https://docs.cloud.google.com/app-lifecycle-manager/create-upload-blueprint)と同じ形)。key は英数字と `.` `_` `-` だけ、値に `,` `"` と制御文字は使えません。渡さなければ、今までと同じです
   ```yaml
       with:
@@ -278,9 +280,8 @@ jobs:
     with:
       image: api
       version: ${{ github.sha }}
-      repository: ${{ vars.IMAGE_REPOSITORY }}
+      repository: ${{ vars.IMAGE_REGISTRY }}  # <リージョン>-docker.pkg.dev/<プロジェクト>
       workload_identity_provider: ${{ vars.WIF_PROVIDER_NAME }}
-      service_account: ${{ vars.IMAGE_SERVICE_ACCOUNT_EMAIL }}
 
   deploy:
     needs: publish
@@ -295,7 +296,7 @@ jobs:
       environment: production
       project: my-project
       region: asia-northeast1
-      image: ${{ needs.publish.outputs.image }}  # <リージョン>-docker.pkg.dev/<プロジェクト>/<リポジトリ>/<イメージ>@sha256:…
+      image: ${{ needs.publish.outputs.image }}  # <リージョン>-docker.pkg.dev/<プロジェクト>/repo-<リポジトリの番号>/<イメージ>@sha256:…
       service: api  # Job なら job: migrate
 ```
 

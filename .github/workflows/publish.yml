@@ -1,9 +1,11 @@
 name: "🐳 イメージの publish"
 
 # プロバイダーのリポジトリが呼ぶ reusable workflow。Docker イメージをビルドして、会社の Artifact Registry (Google Cloud) か ECR (AWS) に push する。
-# - 認証は GitHub の OIDC。Google Cloud は WIF で push の SA を、AWS は push の IAM ロールを借りる。
+# - 認証は GitHub の OIDC。Google Cloud は SA を借りず、WIF のトークン (STS) で、呼び出し元のリポジトリの置き場 (repo-<リポジトリの番号>) に直接 push する。
+#   AWS は push の IAM ロールを借りる。
 #   どちらも、この workflow (main かタグの版) を通したジョブ (job_workflow_ref) にだけ貸す。
 #   そのため、呼び出し元は、この workflow を SHA ではなくタグか main で指定する (SHA だと job_workflow_ref が @<SHA> になり、借りられない)
+# - Google Cloud の置き場は、registry の管理画面の「イメージ」で作る。無ければ、ビルドする前に、作り方を案内して失敗する
 # - 同じタグが既にあれば、ビルドせずに、そのイメージの digest を出す (途中で失敗したときに、同じ版でやり直せる)
 # - 処理の中身は tests/publish_test.sh が、step を抜き出してローカルの registry で確かめる
 on:
@@ -38,16 +40,11 @@ on:
         type: string
         default: "google"
       repository:
-        description: "push 先。google は Docker リポジトリ (<リージョン>-docker.pkg.dev/<プロジェクト>/<リポジトリ>。registry の bootstrap の出力 image_publish の IMAGE_REPOSITORY)。aws は ECR のレジストリと接頭辞 (<アカウント>.dkr.ecr.<リージョン>.amazonaws.com[/<接頭辞>])。イメージは <repository>/<image>"
+        description: "push 先。google は <リージョン>-docker.pkg.dev/<プロジェクト> (registry の bootstrap の出力 image_publish の IMAGE_REGISTRY)。イメージは <repository>/repo-<呼び出し元のリポジトリの番号>/<image>。aws は ECR のレジストリと接頭辞 (<アカウント>.dkr.ecr.<リージョン>.amazonaws.com[/<接頭辞>])。イメージは <repository>/<image>"
         required: true
         type: string
       workload_identity_provider:
         description: "google だけ。WIF のプロバイダー (projects/<番号>/locations/global/workloadIdentityPools/<プール>/providers/<プロバイダー>)。image_publish の WIF_PROVIDER_NAME"
-        required: false
-        type: string
-        default: ""
-      service_account:
-        description: "google だけ。push の SA のメール。image_publish の IMAGE_SERVICE_ACCOUNT_EMAIL"
         required: false
         type: string
         default: ""
@@ -66,7 +63,7 @@ on:
         description: "イメージの digest (sha256:…)。スキップしたときは、既にあるイメージの digest"
         value: ${{ jobs.publish.outputs.digest }}
       image:
-        description: "digest で指定したイメージ (<repository>/<image>@sha256:…)"
+        description: "digest で指定したイメージ (google は <repository>/repo-<リポジトリの番号>/<image>@sha256:…、aws は <repository>/<image>@sha256:…)"
         value: ${{ jobs.publish.outputs.image }}
       pushed:
         description: "push したら true、同じタグが既にあってスキップしたら false"
@@ -81,7 +78,7 @@ jobs:
     timeout-minutes: 30
     permissions:
       contents: read  # 呼び出し元のリポジトリの checkout
-      id-token: write  # WIF・IAM ロールを借りるときに使う ID トークン
+      id-token: write  # WIF のトークン・IAM ロールを借りるときに使う ID トークン
     outputs:
       digest: ${{ steps.exists.outputs.digest || steps.build.outputs.digest }}
       image: ${{ steps.check.outputs.image }}@${{ steps.exists.outputs.digest || steps.build.outputs.digest }}
@@ -97,7 +94,7 @@ jobs:
           FILE: ${{ inputs.file }}
           CLOUD: ${{ inputs.cloud }}
           WORKLOAD_IDENTITY_PROVIDER: ${{ inputs.workload_identity_provider }}
-          SERVICE_ACCOUNT: ${{ inputs.service_account }}
+          REPOSITORY_ID: ${{ github.repository_id }}  # 呼び出し元のリポジトリの番号
           AWS_ROLE_ARN: ${{ inputs.aws_role_arn }}
           ANNOTATIONS: ${{ inputs.annotations }}
         run: |
@@ -131,15 +128,28 @@ jobs:
           region=""
           case "$CLOUD" in
             google)
-              if ! [[ "$REPOSITORY" =~ ^([a-z0-9-]+-docker\.pkg\.dev)/([a-z][a-z0-9-]{4,28}[a-z0-9])/([a-z]([a-z0-9-]*[a-z0-9])?)$ ]]; then
-                echo "::error::repository には、Artifact Registry の Docker リポジトリ (<リージョン>-docker.pkg.dev/<プロジェクト>/<リポジトリ>。スキームは書かない) を書いてください: $REPOSITORY"
+              # v5 までの形 (リポジトリまで書く) は、置き場の形に変わったことを案内する
+              if [[ "$REPOSITORY" =~ ^[a-z0-9-]+-docker\.pkg\.dev/[a-z][a-z0-9-]{4,28}[a-z0-9]/[^/]+ ]]; then
+                echo "::error::v6 から、repository には <リージョン>-docker.pkg.dev/<プロジェクト> までを書きます (registry の bootstrap の出力 image_publish の IMAGE_REGISTRY)。イメージは、リポジトリごとの置き場 repo-<リポジトリの番号> に push します: $REPOSITORY"
+                exit 1
+              fi
+              if ! [[ "$REPOSITORY" =~ ^([a-z0-9-]+-docker\.pkg\.dev)/([a-z][a-z0-9-]{4,28}[a-z0-9])$ ]]; then
+                echo "::error::repository には、<リージョン>-docker.pkg.dev/<プロジェクト> (スキームは書かない。registry の bootstrap の出力 image_publish の IMAGE_REGISTRY) を書いてください: $REPOSITORY"
                 exit 1
               fi
               host=${BASH_REMATCH[1]}
-              if [ -z "$WORKLOAD_IDENTITY_PROVIDER" ] || [ -z "$SERVICE_ACCOUNT" ]; then
-                echo "::error::cloud が google のときは、workload_identity_provider と service_account を書いてください"
+              project=${BASH_REMATCH[2]}
+              location=${host%-docker.pkg.dev}
+              if ! [[ "$WORKLOAD_IDENTITY_PROVIDER" =~ ^projects/[0-9]+/locations/global/workloadIdentityPools/[A-Za-z0-9._-]+/providers/[A-Za-z0-9._-]+$ ]]; then
+                echo "::error::cloud が google のときは、workload_identity_provider に WIF のプロバイダー (projects/<番号>/locations/global/workloadIdentityPools/<プール>/providers/<プロバイダー>) を書いてください: $WORKLOAD_IDENTITY_PROVIDER"
                 exit 1
               fi
+              if ! [[ "$REPOSITORY_ID" =~ ^[0-9]+$ ]]; then
+                echo "::error::呼び出し元のリポジトリの番号 (github.repository_id) を読めません: $REPOSITORY_ID"
+                exit 1
+              fi
+              store=repo-$REPOSITORY_ID
+              prefix=$REPOSITORY/$store
               ;;
             aws)
               # 接頭辞とイメージ名を合わせたものが、ECR のリポジトリの名前になる
@@ -149,6 +159,7 @@ jobs:
               fi
               host=${BASH_REMATCH[1]}
               region=${BASH_REMATCH[2]}
+              prefix=$REPOSITORY
               if ! [[ "$AWS_ROLE_ARN" =~ ^arn:aws:iam::[0-9]{12}:role/[A-Za-z0-9+=,.@_/-]+$ ]]; then
                 echo "::error::cloud が aws のときは、aws_role_arn に push の IAM ロールの ARN (arn:aws:iam::<アカウント>:role/<名前>) を書いてください: $AWS_ROLE_ARN"
                 exit 1
@@ -162,21 +173,94 @@ jobs:
           {
             echo "host=$host"
             echo "region=$region"
-            echo "image=$REPOSITORY/$IMAGE"
-            path=${REPOSITORY#"$host"}
-          echo "path=${path#/}${path:+/}$IMAGE"
+            echo "image=$prefix/$IMAGE"
+            echo "location=${location:-}"
+            echo "project=${project:-}"
+            echo "store=${store:-}"
+            path=${prefix#"$host"}
+            echo "path=${path#/}${path:+/}$IMAGE"
           } >> "$GITHUB_OUTPUT"
 
+      # SA は借りない。google-github-actions/auth は、SA が無いとアクセストークンを出さず、認証情報のファイルを checkout に置くため使わない。
+      # GitHub の ID トークンを、STS で federated token に替える (置き場への push の権限は、WIF の属性 (呼び出し元のリポジトリの番号) に付く)
       - name: "Google Cloud に認証する (WIF)"
         id: auth
         if: inputs.cloud == 'google'
-        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093  # v3.0.0
-        with:
-          workload_identity_provider: ${{ inputs.workload_identity_provider }}
-          service_account: ${{ inputs.service_account }}
-          token_format: access_token
-          # 呼び出し元の checkout に認証情報のファイルを置かない
-          create_credentials_file: false
+        env:
+          WORKLOAD_IDENTITY_PROVIDER: ${{ inputs.workload_identity_provider }}
+          STS_URL: https://sts.googleapis.com/v1/token
+        run: |
+          if [ -z "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ] || [ -z "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}" ]; then
+            echo "::error::ID トークンを取得できません。呼び出す job に permissions: id-token: write を付けてください (fork からの PR では取得できません)"
+            exit 1
+          fi
+          echo "::add-mask::$ACTIONS_ID_TOKEN_REQUEST_TOKEN"
+          # トークンは、コマンドラインにもファイルにも置かない (ヘッダーはプロセス置換で渡す)
+          if ! response=$(curl -sS --fail --max-time 30 --retry 3 --retry-delay 2 -G \
+            -H @<(printf 'Authorization: bearer %s\n' "$ACTIONS_ID_TOKEN_REQUEST_TOKEN") \
+            --data-urlencode "audience=https://iam.googleapis.com/$WORKLOAD_IDENTITY_PROVIDER" "$ACTIONS_ID_TOKEN_REQUEST_URL"); then
+            echo "::error::GitHub から ID トークンを取れませんでした。時間をおいて再実行してください"
+            exit 1
+          fi
+          id_token=$(jq -r '.value // empty' <<< "$response" 2> /dev/null || true)
+          if ! [[ "$id_token" =~ ^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$ ]]; then
+            echo "::error::ID トークンの形ではない値が返りました"
+            exit 1
+          fi
+          echo "::add-mask::$id_token"
+          # STS で、ID トークンを federated token (アクセストークン) に替える
+          if ! response=$(SUBJECT_TOKEN="$id_token" AUDIENCE="//iam.googleapis.com/$WORKLOAD_IDENTITY_PROVIDER" jq -n '{
+              grantType: "urn:ietf:params:oauth:grant-type:token-exchange",
+              requestedTokenType: "urn:ietf:params:oauth:token-type:access_token",
+              subjectTokenType: "urn:ietf:params:oauth:token-type:jwt",
+              scope: "https://www.googleapis.com/auth/cloud-platform",
+              audience: env.AUDIENCE,
+              subjectToken: env.SUBJECT_TOKEN
+            }' | curl -sS --max-time 30 -X POST -H "Content-Type: application/json" --data-binary @- -w $'\n%{http_code}' "$STS_URL"); then
+            echo "::error::STS ($STS_URL) に繋がりません"
+            exit 1
+          fi
+          status=${response##*$'\n'}
+          body=${response%$'\n'*}
+          token=""
+          if [ "$status" = "200" ]; then token=$(jq -r '.access_token // empty' <<< "$body" 2> /dev/null || true); fi
+          if [ -z "$token" ]; then
+            # トークンは出さず、STS の error だけを出す
+            detail=$(jq -r '[.error, .error_description] | map(select(type == "string")) | join(": ")' <<< "$body" 2> /dev/null || true)
+            echo "::error::STS でアクセストークンに替えられませんでした (HTTP $status): ${detail:-応答を読めません}"
+            exit 1
+          fi
+          echo "::add-mask::$token"
+          echo "access_token=$token" >> "$GITHUB_OUTPUT"
+
+      - name: "置き場があるか確かめる"
+        id: store
+        if: inputs.cloud == 'google'
+        env:
+          TOKEN: ${{ steps.auth.outputs.access_token }}
+          AR_API: https://artifactregistry.googleapis.com
+          PROJECT: ${{ steps.check.outputs.project }}
+          LOCATION: ${{ steps.check.outputs.location }}
+          STORE: ${{ steps.check.outputs.store }}
+        run: |
+          # 置き場は、registry の管理画面で作る。無いまま push しても断られるため、ビルドする前に確かめる
+          status=$(curl -sS -o /dev/null --max-time 30 -w '%{http_code}' \
+            -H @<(printf 'Authorization: Bearer %s\n' "$TOKEN") \
+            "$AR_API/v1/projects/$PROJECT/locations/$LOCATION/repositories/$STORE") || {
+            echo "::error::Artifact Registry ($AR_API) に繋がりません"
+            exit 1
+          }
+          case "$status" in
+            200) ;;
+            404 | 403)
+              echo "::error::置き場 $STORE ($PROJECT) を読めません。registry の管理画面の「イメージ」で、$GITHUB_REPOSITORY の置き場を作ってください (作ってあれば、このリポジトリから main か保護したタグの push・workflow_dispatch・release で呼んでいるかを確かめてください)"
+              exit 1
+              ;;
+            *)
+              echo "::error::置き場 $STORE ($PROJECT) があるか確かめられません (HTTP $status)"
+              exit 1
+              ;;
+          esac
 
       - name: "AWS に認証する (IAM ロールを借りる)"
         id: aws-auth
