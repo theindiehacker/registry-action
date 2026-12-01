@@ -264,6 +264,12 @@ cat > "$work/bin/trivy" << FAKE
 #!/usr/bin/env bash
 printf '%s\n' "\$@" > "$work/trivy-args"
 pwd > "$work/trivy-cwd"
+# 認証情報の渡し方を記録する: DOCKER_CONFIG の場所・設定の中身・ディレクトリとファイルのモード・TRIVY_USERNAME/PASSWORD の有無・ACCESS_TOKEN の有無
+printf '%s' "\${DOCKER_CONFIG-}" > "$work/trivy-docker-config"
+cat "\${DOCKER_CONFIG:-/nonexistent}/config.json" > "$work/trivy-docker-config-content" 2> /dev/null || true
+stat -c '%a' "\${DOCKER_CONFIG:-/nonexistent}" > "$work/trivy-docker-config-dirmode" 2> /dev/null || true
+stat -c '%a' "\${DOCKER_CONFIG:-/nonexistent}/config.json" > "$work/trivy-docker-config-filemode" 2> /dev/null || true
+env | grep -E '^(TRIVY_USERNAME|TRIVY_PASSWORD|ACCESS_TOKEN)=' > "$work/trivy-env-creds" || true
 # 渡された --config の中身 (空であること) を記録する
 while [ \$# -gt 0 ]; do
   if [ "\$1" = "--config" ]; then cat "\$2" > "$work/trivy-config-content"; fi
@@ -273,14 +279,14 @@ exit "\${FAKE_TRIVY_EXIT:-0}"
 FAKE
 chmod +x "$work/bin/trivy"
 token="ya29.secret-access-token"
-scan_env=(IMAGE="$image" IGNORE_FILE= TRIVY_USERNAME="$(step_field scan env.TRIVY_USERNAME)" TRIVY_PASSWORD="$token")
+scan_env=(IMAGE="$image" IGNORE_FILE= ACCESS_TOKEN="$token")
 
 expect_ok "scan: trivy が 0 を返せば通る" run_step scan "${scan_env[@]}" FAKE_TRIVY_EXIT=0
 expect_fail "scan: trivy が 1 を返すと失敗する" run_step scan "${scan_env[@]}" FAKE_TRIVY_EXIT=1
 
 run_step scan "${scan_env[@]}" > /dev/null
 args=$(tr '\n' ' ' < "$work/trivy-args")
-for want in "image" "--scanners vuln" "--severity CRITICAL,HIGH" "--ignore-unfixed" "--exit-code 1" "--db-repository mirror.gcr.io/aquasec/trivy-db" "$image"; do
+for want in "image" "--scanners vuln" "--severity CRITICAL,HIGH" "--ignore-unfixed" "--exit-code 1" "--db-repository mirror.gcr.io/aquasec/trivy-db" "--java-db-repository mirror.gcr.io/aquasec/trivy-java-db" "$image"; do
   if [[ "$args" == *"$want"* ]]; then pass "scan: 引数に $want がある"; else fail "scan: 引数に $want が無い: $args"; fi
 done
 # 設定が無くても、Trivy の既定 (作業ディレクトリの .trivyignore・trivy.yaml) に任せず、workflow が作る空のファイルを明示する
@@ -291,12 +297,29 @@ if [[ "$config" == /* ]] && [ ! -s "$work/trivy-config-content" ]; then pass "sc
 if [ "$ignorefile" != "$PWD/.trivyignore" ] && [[ "$ignorefile" == "$work"/* ]]; then pass "scan: 設定が無ければ、workflow が作る空のファイルを --ignorefile にする"; else fail "scan: --ignorefile が workflow の外: $ignorefile"; fi
 if [ "$(cat "$work/trivy-cwd")" != "$PWD" ] && [[ "$(cat "$work/trivy-cwd")" == "$work"/* ]]; then pass "scan: checkout でなく、空の作業ディレクトリで動かす"; else fail "scan: 作業ディレクトリが checkout: $(cat "$work/trivy-cwd")"; fi
 if grep -q "$token" "$work/trivy-args"; then fail "scan: パスワード (アクセストークン) を引数に渡した"; else pass "scan: パスワードを引数に渡さない"; fi
-if [ "$(step_field scan env.TRIVY_USERNAME)" = "oauth2accesstoken" ] &&
-  [ "$(step_field scan env.TRIVY_PASSWORD)" = '${{ steps.auth.outputs.access_token }}' ]; then
-  pass "scan: アクセストークンを TRIVY_USERNAME・TRIVY_PASSWORD で渡す"
+if [ "$(step_field scan env.ACCESS_TOKEN)" = '${{ steps.auth.outputs.access_token }}' ] &&
+  [ "$(step_field scan env.TRIVY_USERNAME)" = "null" ] && [ "$(step_field scan env.TRIVY_PASSWORD)" = "null" ]; then
+  pass "scan: アクセストークンを ACCESS_TOKEN で受け取り、TRIVY_USERNAME・TRIVY_PASSWORD は設定しない"
 else
-  fail "scan: TRIVY_USERNAME・TRIVY_PASSWORD が違う"
+  fail "scan: env が違う (ACCESS_TOKEN が無いか、TRIVY_USERNAME・TRIVY_PASSWORD がある)"
 fi
+# Trivy が繋ぐほかの置き場 (脆弱性の DB・Java DB) に、認証情報を送らない: イメージの置き場のホストだけの docker の設定を渡す
+image_host="${image%%/*}"
+docker_config=$(cat "$work/trivy-docker-config")
+if [ "$(jq -r '.auths | keys | join(",")' "$work/trivy-docker-config-content")" = "$image_host" ] &&
+  [ "$(jq -r '.auths | length' "$work/trivy-docker-config-content")" = "1" ] &&
+  [ "$(jq -r --arg h "$image_host" '.auths[$h].auth' "$work/trivy-docker-config-content" | base64 -d)" = "oauth2accesstoken:$token" ]; then
+  pass "scan: DOCKER_CONFIG の auths は、イメージの置き場のホスト ($image_host) だけ"
+else
+  fail "scan: DOCKER_CONFIG の auths が違う: $(cat "$work/trivy-docker-config-content")"
+fi
+if [ -n "$docker_config" ] && [[ "$docker_config" == "$work"/* ]]; then pass "scan: DOCKER_CONFIG は RUNNER_TEMP の下 (checkout の外)"; else fail "scan: DOCKER_CONFIG の場所が違う: $docker_config"; fi
+if [ "$(cat "$work/trivy-docker-config-dirmode")" = "700" ] && [ "$(cat "$work/trivy-docker-config-filemode")" = "600" ]; then pass "scan: 設定のディレクトリは 0700・ファイルは 0600"; else fail "scan: モードが違う: $(cat "$work/trivy-docker-config-dirmode") $(cat "$work/trivy-docker-config-filemode")"; fi
+if [ ! -s "$work/trivy-env-creds" ]; then pass "scan: Trivy の環境に TRIVY_USERNAME・TRIVY_PASSWORD・ACCESS_TOKEN が無い"; else fail "scan: Trivy の環境に認証情報がある: $(cut -d= -f1 "$work/trivy-env-creds" | tr '\n' ' ')"; fi
+if [ -n "$docker_config" ] && [ ! -e "$docker_config" ]; then pass "scan: 一時の docker の設定は、step の後に消える"; else fail "scan: 一時の docker の設定が残っている: $docker_config"; fi
+run_step scan "${scan_env[@]}" FAKE_TRIVY_EXIT=1 > /dev/null 2>&1 || true
+docker_config=$(cat "$work/trivy-docker-config")
+if [ -n "$docker_config" ] && [ ! -e "$docker_config" ]; then pass "scan: trivy が失敗しても、一時の docker の設定は消える"; else fail "scan: 失敗時に一時の docker の設定が残っている: $docker_config"; fi
 if [ "$(step_field scan env.IGNORE_FILE)" = '${{ steps.ignore.outputs.file }}' ]; then
   pass "scan: 確かめた設定のファイルだけを使う"
 else

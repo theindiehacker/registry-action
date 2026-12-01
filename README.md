@@ -310,7 +310,7 @@ jobs:
 - **タグで呼ぶ**: デプロイ用の SA を借りられるのは、この workflow をリリースタグ (`@refs/tags/v…`) で使い、GitHub の Environment を通したジョブだけです (ID トークンの `job_workflow_ref` と `environment`)。SHA で指定すると `job_workflow_ref` が `@<SHA>` になり、借りられません。`main` を指定しても借りられません。Environment は、`development` 以外は `main` からだけ借りられます。
 - **digest だけ**: `image` は `@sha256:<64 桁>` の digest だけを受け付けます。タグは付け替えられるので、検査したものと別のものがデプロイされるのを防ぐためです。
 - **止める重大度**: CRITICAL と HIGH のうち、修正版があるもの (`--ignore-unfixed`) が 1 つでもあれば、ジョブは失敗し、デプロイの step は動きません。検査は脆弱性だけです (`--scanners vuln`)。脆弱性の DB は `mirror.gcr.io/aquasec/trivy-db` から取ります。
-- **Trivy**: 版と SHA-256 を workflow に固定し、ダウンロードを確かめてから入れます。Artifact Registry へは、認証で得たアクセストークンで入ります (引数・ログには出しません)。
+- **Trivy**: 版と SHA-256 を workflow に固定し、ダウンロードを確かめてから入れます。Artifact Registry へは、認証で得たアクセストークンを、イメージの置き場のホストだけを書いた一時の docker の設定 (`DOCKER_CONFIG`。`$RUNNER_TEMP` の下で、検査の後に消す) で渡します。脆弱性の DB や Java DB の置き場には、トークンを送りません (引数・ログにも出しません)。Java DB は `mirror.gcr.io/aquasec/trivy-java-db` に固定します。
 - **検査から外す**: 直せない・影響しない脆弱性は、呼び出し元のリポジトリの `.trivyignore.yaml` (`ignore_file`) に書きます。ファイルが無ければ何も外しません。どの項目 (`vulnerabilities`・`misconfigurations`・`secrets`・`licenses`) にも、`statement` (理由) と `expired_at` (期限。`YYYY-MM-DD`) が要り、足りなければ検査の前に失敗します。期限を過ぎた項目は、Trivy が外しません。`ignore_file` は、拡張子が `.yaml` か `.yml` で、先頭のキーが `vulnerabilities`・`misconfigurations`・`secrets`・`licenses` だけの YAML にします (Trivy は拡張子で形を決めるため、それ以外は断ります)。`expired_at` は `YYYY-MM-DD` だけで、引用符で囲まずに書きます (`"2026-12-31"` は、Trivy が RFC 3339 として読めないため断ります)。空のファイルは、何も外さない設定として通ります。Trivy は、呼び出し元のリポジトリの `.trivyignore`・`trivy.yaml` を読みません (空の作業ディレクトリで、空の設定を明示して動かします)。
   ```yaml
   # .trivyignore.yaml

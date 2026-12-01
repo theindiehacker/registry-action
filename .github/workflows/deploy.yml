@@ -228,16 +228,28 @@ jobs:
           echo "$RUNNER_TEMP/trivy-bin" >> "$GITHUB_PATH"
 
       # CRITICAL・HIGH のうち、修正版があるものを見つけたら失敗する (次の deploy の step は動かない)。
-      # Artifact Registry には、認証で得たアクセストークンを環境変数で渡す (引数・ログに出さない)。
+      # Artifact Registry には、認証で得たアクセストークンを、一時の docker の設定 (DOCKER_CONFIG) に、イメージの置き場のホストだけに書いて渡す
+      # (TRIVY_USERNAME・TRIVY_PASSWORD は、脆弱性の DB や Java DB など、Trivy が繋ぐすべての置き場に Basic 認証で送るため使わない。引数・ログにも出さない)。
       # 脆弱性の DB は、Docker Hub・GHCR の rate limit を避けるため、mirror.gcr.io から取る
       - name: "イメージを検査する (Trivy)"
         id: scan
         env:
           IMAGE: ${{ inputs.image }}
           IGNORE_FILE: ${{ steps.ignore.outputs.file }}
-          TRIVY_USERNAME: oauth2accesstoken
-          TRIVY_PASSWORD: ${{ steps.auth.outputs.access_token }}
+          ACCESS_TOKEN: ${{ steps.auth.outputs.access_token }}
         run: |
+          # イメージの置き場のホストだけの認証情報を、$RUNNER_TEMP の一時のディレクトリ (checkout の外。0700・ファイルは 0600) に置き、終わったら消す。
+          # Trivy は、置き場のホストごとに docker の設定から認証情報を引く
+          registry_host="${IMAGE%%/*}"
+          docker_config=$(mktemp -d "$RUNNER_TEMP/trivy-docker-XXXXXX")
+          trap 'rm -rf "$docker_config"' EXIT
+          chmod 700 "$docker_config"
+          umask 077
+          auth=$(printf '%s' "oauth2accesstoken:$ACCESS_TOKEN" | base64 | tr -d '\n')
+          jq -n --arg host "$registry_host" --arg auth "$auth" '{auths: {($host): {auth: $auth}}}' > "$docker_config/config.json"
+          chmod 600 "$docker_config/config.json"
+          unset auth ACCESS_TOKEN
+          export DOCKER_CONFIG="$docker_config"
           # Trivy は、作業ディレクトリの .trivyignore (理由も期限も無い) と trivy.yaml (skip・ignore の設定) を、何も指定しないと読む。
           # 呼び出し元のリポジトリの checkout で動かさず、空の作業ディレクトリと、この workflow が作る空の設定を、絶対パスで明示する
           trivy_dir=$(mktemp -d "$RUNNER_TEMP/trivy-run-XXXXXX")
@@ -250,7 +262,7 @@ jobs:
           fi
           cd "$trivy_dir"
           trivy --config "$trivy_dir/trivy.yaml" image --scanners vuln --severity CRITICAL,HIGH --ignore-unfixed --exit-code 1 \
-            --db-repository mirror.gcr.io/aquasec/trivy-db --ignorefile "$ignore_path" "$IMAGE"
+            --db-repository mirror.gcr.io/aquasec/trivy-db --java-db-repository mirror.gcr.io/aquasec/trivy-java-db --ignorefile "$ignore_path" "$IMAGE"
 
       # 検査した digest のまま更新する。gcloud には、認証情報のファイルではなく、アクセストークンを環境変数で渡す
       - name: "Cloud Run にデプロイする"
