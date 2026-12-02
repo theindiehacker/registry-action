@@ -1,16 +1,15 @@
 name: "📦 リリース"
 
-# Actions の画面から version: vX.Y.Z で実行すると、main の先頭にタグを付け、
+# 管理者が main のコミットに vX.Y.Z のタグを付けると動き、そのタグのコミットから、
 # ローカル向けの helper のバイナリと build provenance を付けた Release を作る。
 # GitHub Actions の Action は、Release のバイナリではなく、固定したコミットのソースからビルドする。
-# ワークフローの GITHUB_TOKEN で作ったタグでは、ほかのワークフローが動かないため、タグから Release までを 1 つのジョブで行う
+# - v で始まるタグを作れるのは管理者だけ (このリポジトリのルールセット「🔒 リリースタグの作成は管理者だけ」)。
+#   deploy.yml は、v で始まるタグで呼んだジョブにだけデプロイ用の SA が貸される (platform の WIF の attribute.deploy) ので、
+#   タグを作れると、検査を飛ばす deploy.yml を通せてしまう。そのため、この workflow もタグを作らず、管理者が付けたタグから Release だけを作る
+# - タグは、組織のルールセット「🔒 リリースタグの変更禁止」で、動かすことも消すこともできない
 on:
-  workflow_dispatch:
-    inputs:
-      version:
-        description: "リリースする版 (vX.Y.Z)"
-        required: true
-        type: string
+  push:
+    tags: ["v*"]
 
 permissions: {}
 
@@ -21,13 +20,15 @@ concurrency:
 
 jobs:
   release:
-    name: "${{ inputs.version }} をリリース"
-    # main 以外のブランチからはリリースしない
-    if: github.ref == 'refs/heads/main'
+    name: "${{ github.ref_name }} をリリース"
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    # run の step を bash -eo pipefail で動かす
+    defaults:
+      run:
+        shell: bash
     permissions:
-      contents: write      # タグと Release の作成
+      contents: write      # Release の作成 (タグは作らない。ルールセットで、GITHUB_TOKEN ではタグを作れない)
       id-token: write      # build provenance の署名
       attestations: write  # build provenance の保存
     steps:
@@ -35,15 +36,28 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          VERSION: ${{ inputs.version }}
+          VERSION: ${{ github.ref_name }}
         run: |
           if ! [[ "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "::error::version は vX.Y.Z の形で指定してください: $VERSION"
+            echo "::error::タグは vX.Y.Z の形にしてください。この形でないタグからは Release を作りません: $VERSION"
             exit 1
           fi
+          # main に入ったコミット (レビューを通したもの) にだけ Release を作る。
+          # タグの名前で比べる (注釈付きのタグでも、GitHub がコミットにたどる)。main がタグのコミットと同じか、その先にあること
+          if ! status=$(gh api "repos/$GH_REPO/compare/$VERSION...main" --jq .status); then
+            echo "::error::$VERSION と main を比べられません"
+            exit 1
+          fi
+          case "$status" in
+            identical | ahead) ;;
+            *)
+              echo "::error::$VERSION のコミットは main にありません (main との関係: $status)。main のコミットにタグを付けてください"
+              exit 1
+              ;;
+          esac
           # 一度出した版は作り直さない (利用者は SHA で固定しているため、中身を変えるときは次の版にする)
-          if gh api "repos/$GH_REPO/git/ref/tags/$VERSION" > /dev/null 2>&1; then
-            echo "::error::$VERSION のタグは既にあります。次の版を指定してください"
+          if gh release view "$VERSION" > /dev/null 2>&1; then
+            echo "::error::$VERSION の Release は既にあります。中身を変えるときは、次の版のタグを付けてください"
             exit 1
           fi
 
@@ -77,12 +91,13 @@ jobs:
         with:
           subject-path: dist/terraform-credentials-registry_*
 
-      # --target のコミット (ビルドしたもの) にタグを付け、Release をバイナリ付きで一度に作る
-      - name: "タグと Release を作る"
+      # 管理者が付けたタグ (ビルドしたコミット) に、Release をバイナリ付きで一度に作る。
+      # --verify-tag で、タグが無ければ作らずに失敗する (この workflow はタグを作らない)
+      - name: "Release を作る"
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          VERSION: ${{ inputs.version }}
+          VERSION: ${{ github.ref_name }}
         run: |
-          gh release create "$VERSION" dist/* --target "$GITHUB_SHA" --title "$VERSION" --generate-notes
-          echo "$VERSION: $GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
+          gh release create "$VERSION" dist/* --verify-tag --title "$VERSION" --generate-notes
+          echo "$VERSION: $(git rev-parse HEAD)" >> "$GITHUB_STEP_SUMMARY"
