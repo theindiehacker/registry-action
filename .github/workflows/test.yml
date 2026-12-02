@@ -57,10 +57,28 @@ jobs:
         with:
           persist-credentials: false
 
-      # publish.yml の step を抜き出し、ローカルの registry (registry:2) と偽の aws コマンドで、入力の検査 (google・aws)・ログイン・スキップ・ビルドと push・digest を確かめる。
-      # WIF・IAM ロールの借り方と、本物の Artifact Registry・ECR への push は、ここでは確かめない
+      # publish.yml の step を抜き出し、ローカルの registry (registry:2)・偽の GitHub (ID トークン)・STS・Artifact Registry の HTTP サーバーと偽の aws コマンドで、
+      # 入力の検査 (google・aws)・STS の交換・置き場の確かめ・ログイン・スキップ・ビルドと push・digest を確かめる。
+      # 本物の STS・IAM ロールの借り方と、本物の Artifact Registry・ECR への push は、ここでは確かめない
       - name: "tests/publish_test.sh"
         run: bash tests/publish_test.sh
+
+  deploy:
+    name: "Cloud Run へのデプロイの reusable workflow (偽の trivy・gcloud)"
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: "Checkout"
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      # deploy.yml の step を抜き出し、偽の trivy・gcloud・curl で、入力の検査・検査から外す設定・Trivy の入れ方と引数・gcloud の引数・ジョブの environment と権限を確かめる。
+      # WIF の認証と、本物の Trivy・Cloud Run は、ここでは確かめない
+      - name: "tests/deploy_test.sh"
+        run: bash tests/deploy_test.sh
 
   upload:
     name: "モジュールの upload の reusable workflow (偽の registry)"

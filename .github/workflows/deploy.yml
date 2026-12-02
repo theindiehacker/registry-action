@@ -1,0 +1,306 @@
+name: "🚚 Cloud Run へのデプロイ"
+
+# アプリのリポジトリが呼ぶ reusable workflow。publish.yml が出した digest 指定のイメージを Trivy で検査し、通ったときだけ Cloud Run (サービスか Job) にデプロイする。
+# - 認証は GitHub の OIDC。WIF でデプロイ用の SA を借りる。この SA は、この workflow をリリースタグ (@refs/tags/v*) で使い、GitHub の Environment を通したジョブ (job_workflow_ref・environment) にだけ貸される。
+#   そのため、呼び出し元は、この workflow を SHA ではなくリリースタグで指定する (SHA だと job_workflow_ref が @<SHA> になり、借りられない)
+# - イメージは digest で指定する (タグは付け替えられるため、検査したものとデプロイするものが変わりうる)。検査した digest をそのままデプロイする
+# - 検査で CRITICAL・HIGH (修正版のあるもの) を見つけたら、ジョブは失敗し、デプロイの step は動かない
+# - 処理の中身は tests/deploy_test.sh が、step を抜き出して偽の trivy・gcloud で確かめる
+on:
+  workflow_call:
+    inputs:
+      workload_identity_provider:
+        description: "WIF のプロバイダー (projects/<番号>/locations/global/workloadIdentityPools/<プール>/providers/<プロバイダー>)"
+        required: true
+        type: string
+      service_account:
+        description: "デプロイ用の SA のメール"
+        required: true
+        type: string
+      environment:
+        description: "GitHub の Environment の名前。ID トークンの environment になり、デプロイ用の SA を借りる条件になる"
+        required: true
+        type: string
+      project:
+        description: "Cloud Run のプロジェクト"
+        required: true
+        type: string
+      region:
+        description: "Cloud Run のリージョン (例: asia-northeast1)"
+        required: true
+        type: string
+      image:
+        description: "デプロイするイメージ。<リージョン>-docker.pkg.dev/<プロジェクト>/<リポジトリ>/<イメージ>@sha256:<64 桁> の digest だけ (publish.yml の出力 image)。タグは断る"
+        required: true
+        type: string
+      service:
+        description: "Cloud Run のサービスの名前。service と job のどちらか 1 つだけ書く"
+        required: false
+        type: string
+        default: ""
+      job:
+        description: "Cloud Run の Job の名前。service と job のどちらか 1 つだけ書く"
+        required: false
+        type: string
+        default: ""
+      ignore_file:
+        description: "検査から外すものを書いた Trivy の YAML (リポジトリの中の相対パス)。ファイルが無ければ何も外さない"
+        required: false
+        type: string
+        default: ".trivyignore.yaml"
+
+permissions: {}
+
+jobs:
+  deploy:
+    name: "${{ inputs.service || inputs.job }} を deploy"
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    # run の step を、テストと同じ bash -eo pipefail で動かす
+    defaults:
+      run:
+        shell: bash
+    # ID トークンの environment になる (デプロイ用の SA を借りる条件)
+    environment: ${{ inputs.environment }}
+    permissions:
+      contents: read  # 呼び出し元のリポジトリの checkout (検査から外す設定を読む)
+      id-token: write  # WIF でデプロイ用の SA を借りるときに使う ID トークン
+    steps:
+      - name: "入力を確かめる"
+        id: check
+        env:
+          WORKLOAD_IDENTITY_PROVIDER: ${{ inputs.workload_identity_provider }}
+          SERVICE_ACCOUNT: ${{ inputs.service_account }}
+          ENVIRONMENT: ${{ inputs.environment }}
+          PROJECT: ${{ inputs.project }}
+          REGION: ${{ inputs.region }}
+          IMAGE: ${{ inputs.image }}
+          SERVICE: ${{ inputs.service }}
+          JOB: ${{ inputs.job }}
+          IGNORE_FILE: ${{ inputs.ignore_file }}
+        run: |
+          if ! [[ "$WORKLOAD_IDENTITY_PROVIDER" =~ ^projects/[0-9]+/locations/global/workloadIdentityPools/[a-z0-9-]+/providers/[a-z0-9-]+$ ]]; then
+            echo "::error::workload_identity_provider には、WIF のプロバイダー (projects/<番号>/locations/global/workloadIdentityPools/<プール>/providers/<プロバイダー>) を書いてください"
+            exit 1
+          fi
+          if ! [[ "$SERVICE_ACCOUNT" =~ ^[a-z][a-z0-9-]{4,28}[a-z0-9]@[a-z][a-z0-9-]{4,28}[a-z0-9]\.iam\.gserviceaccount\.com$ ]]; then
+            echo "::error::service_account には、SA のメール (<名前>@<プロジェクト>.iam.gserviceaccount.com) を書いてください: $SERVICE_ACCOUNT"
+            exit 1
+          fi
+          if [ -z "${ENVIRONMENT//[[:space:]]/}" ] || [[ "$ENVIRONMENT" == *[[:cntrl:]]* ]]; then
+            echo "::error::environment には、GitHub の Environment の名前を書いてください"
+            exit 1
+          fi
+          if ! [[ "$PROJECT" =~ ^[a-z][a-z0-9-]{4,28}[a-z0-9]$ ]]; then
+            echo "::error::project には、Cloud Run のプロジェクトの ID を書いてください: $PROJECT"
+            exit 1
+          fi
+          if ! [[ "$REGION" =~ ^[a-z]+-[a-z]+[0-9]+$ ]]; then
+            echo "::error::region には、Cloud Run のリージョン (asia-northeast1 など) を書いてください: $REGION"
+            exit 1
+          fi
+          # digest だけ。タグは付け替えられるので、検査したものと別のものがデプロイされうる。イメージ名には / を含められる
+          image_pattern='^[a-z0-9-]+-docker\.pkg\.dev/[a-z][a-z0-9-]{4,28}[a-z0-9]/[a-z]([a-z0-9-]*[a-z0-9])?/[a-z0-9]+([._-][a-z0-9]+)*(/[a-z0-9]+([._-][a-z0-9]+)*)*@sha256:[0-9a-f]{64}$'
+          if ! [[ "$IMAGE" =~ $image_pattern ]]; then
+            echo "::error::image には、digest で指定した Artifact Registry のイメージ (<リージョン>-docker.pkg.dev/<プロジェクト>/<リポジトリ>/<イメージ>@sha256:<64 桁>。タグは使えない。publish.yml の出力 image) を書いてください: $IMAGE"
+            exit 1
+          fi
+          # service と job のどちらか 1 つだけ。Cloud Run の名前の形 (英小文字で始まり、英小文字・数字・- で、49 文字まで)
+          if [ -n "$SERVICE" ] && [ -n "$JOB" ]; then
+            echo "::error::service と job は、どちらか 1 つだけ書いてください"
+            exit 1
+          fi
+          if [ -z "$SERVICE" ] && [ -z "$JOB" ]; then
+            echo "::error::service (Cloud Run のサービス) か job (Cloud Run の Job) のどちらかを書いてください"
+            exit 1
+          fi
+          if ! [[ "${SERVICE:-$JOB}" =~ ^[a-z]([a-z0-9-]{0,47}[a-z0-9])?$ ]]; then
+            echo "::error::service・job には、Cloud Run の名前 (英小文字で始まり、英小文字・数字・- だけ。49 文字まで) を書いてください: ${SERVICE:-$JOB}"
+            exit 1
+          fi
+          # ignore_file は、リポジトリの中だけ (checkout の外のファイルで、検査から外させない)。
+          # - 拡張子は .yaml か .yml だけ (Trivy は拡張子で形を決め、ほかは 1 行 1 ID の平文として読むため、理由と期限の確かめをすり抜ける)
+          # - - で始めない (コマンドのオプションとして読まれないように)
+          if [[ -n "$IGNORE_FILE" ]]; then
+            if [[ "$IGNORE_FILE" == /* || "$IGNORE_FILE" == "~"* || "$IGNORE_FILE" == -* || "/$IGNORE_FILE/" == *"/../"* ]]; then
+              echo "::error::ignore_file には、リポジトリの中の相対パス (.. を含まず、- で始まらない) を書いてください: $IGNORE_FILE"
+              exit 1
+            fi
+            if ! [[ "$IGNORE_FILE" =~ \.ya?ml$ ]]; then
+              echo "::error::ignore_file の拡張子は .yaml か .yml にしてください: $IGNORE_FILE"
+              exit 1
+            fi
+          fi
+
+      - name: "Checkout"
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Trivy が読む前に、期限と理由の無い設定を断る (理由の無い除外や、いつまでも続く除外を残さない)
+      - name: "検査から外す設定を確かめる"
+        id: ignore
+        env:
+          IGNORE_FILE: ${{ inputs.ignore_file }}
+        run: |
+          if [ -z "$IGNORE_FILE" ] || [ ! -e "$IGNORE_FILE" ]; then
+            echo "検査から外すものはありません ($IGNORE_FILE が無い)"
+            echo "file=" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # シンボリックリンクは、リポジトリの外のファイルを指せるため断る
+          if [ -L "$IGNORE_FILE" ] || [ ! -f "$IGNORE_FILE" ]; then
+            echo "::error::$IGNORE_FILE は、シンボリックリンクでない通常のファイルにしてください"
+            exit 1
+          fi
+          # 先頭が、vulnerabilities・misconfigurations・secrets・licenses だけの map であること (ほかのキーは、Trivy が読んでも、ここで確かめられない)
+          # (空のファイル・コメントだけのファイルは、何も外さない設定として通す)
+          if ! keys=$(yq -r '(. // {}) | keys | .[]' "$IGNORE_FILE"); then
+            echo "::error file=$IGNORE_FILE::YAML の map (vulnerabilities・misconfigurations・secrets・licenses) として読めません"
+            exit 1
+          fi
+          while IFS= read -r key; do
+            case "$key" in
+              vulnerabilities | misconfigurations | secrets | licenses | "") ;;
+              *)
+                echo "::error file=$IGNORE_FILE::使えないキーです (vulnerabilities・misconfigurations・secrets・licenses だけ): $key"
+                exit 1
+                ;;
+            esac
+          done <<< "$keys"
+          # どの項目にも、statement (理由) と expired_at (期限。YYYY-MM-DD) を要求する。
+          # 1 項目 1 行 "<section>|<statement の長さ>|<expired_at の長さ>|<expired_at>|<id>" にして、bash で確かめる
+          # (yq は python 版と mikefarah 版の両方で動く書き方にする)
+          if ! items=$(yq -r '
+            (.vulnerabilities[]? | select(. != null) | "vulnerabilities|\(.statement | length)|\(.expired_at | length)|\(.expired_at)|\(.id)"),
+            (.misconfigurations[]? | select(. != null) | "misconfigurations|\(.statement | length)|\(.expired_at | length)|\(.expired_at)|\(.id)"),
+            (.secrets[]? | select(. != null) | "secrets|\(.statement | length)|\(.expired_at | length)|\(.expired_at)|\(.id)"),
+            (.licenses[]? | select(. != null) | "licenses|\(.statement | length)|\(.expired_at | length)|\(.expired_at)|\(.id)")
+          ' "$IGNORE_FILE"); then
+            echo "::error file=$IGNORE_FILE::各項目は、YAML の map の一覧にしてください"
+            exit 1
+          fi
+          invalid=0
+          # 引用符で囲んだ日付 ("2026-12-31") は、Trivy が RFC 3339 の時刻として読めず断るため、ここでも断る
+          if grep -Eq '^[[:space:]-]*expired_at:[[:space:]]*["'"'"']' "$IGNORE_FILE"; then
+            echo "::error file=$IGNORE_FILE::expired_at は、引用符で囲まずに書いてください (expired_at: 2026-12-31)"
+            invalid=1
+          fi
+          while IFS='|' read -r section statement_length expired_length expired_at id; do
+            # mikefarah 版の yq は、空の一覧からも、中身の空の行を 1 つ返すことがあるため飛ばす (本物の項目は、statement の長さが数字で入る)
+            if [ -z "$section" ] || [ -z "$statement_length" ]; then continue; fi
+            if [ "$statement_length" = "0" ] || [ "$expired_length" != "10" ] || ! [[ "$expired_at" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]; then
+              echo "::error file=$IGNORE_FILE::検査から外す項目には、statement (理由) と expired_at (期限。YYYY-MM-DD) が要ります: $section: $id"
+              invalid=1
+            fi
+          done <<< "$items"
+          if [ "$invalid" = "1" ]; then
+            exit 1
+          fi
+          echo "file=$IGNORE_FILE" >> "$GITHUB_OUTPUT"
+
+      - name: "Google Cloud に認証する (WIF)"
+        id: auth
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093  # v3.0.0
+        with:
+          workload_identity_provider: ${{ inputs.workload_identity_provider }}
+          service_account: ${{ inputs.service_account }}
+          token_format: access_token
+          # 呼び出し元の checkout に認証情報のファイルを置かない
+          create_credentials_file: false
+
+      # 版を固定し、ダウンロードしたファイルの SHA-256 を確かめてから入れる (版を上げるときは、版と SHA-256 を一緒に直す。
+      # SHA-256 は、リリースの trivy_<版>_checksums.txt の trivy_<版>_Linux-64bit.tar.gz の行)
+      - name: "Trivy を入れる"
+        id: trivy
+        env:
+          TRIVY_VERSION: "0.76.2"
+          TRIVY_SHA256: "bc0fc726e017b8927a62b2d3531d7a84ee01769daf5c99ed866dced54089fdbf"
+        run: |
+          archive="$RUNNER_TEMP/trivy.tar.gz"
+          curl -fsSL --retry 3 -o "$archive" "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
+          if ! echo "$TRIVY_SHA256  $archive" | sha256sum -c --quiet -; then
+            echo "::error::Trivy ${TRIVY_VERSION} の SHA-256 が合いません。ダウンロードを信用できないため、検査せずに止めます"
+            exit 1
+          fi
+          mkdir -p "$RUNNER_TEMP/trivy-bin"
+          tar -xzf "$archive" -C "$RUNNER_TEMP/trivy-bin" trivy
+          echo "$RUNNER_TEMP/trivy-bin" >> "$GITHUB_PATH"
+
+      # CRITICAL・HIGH のうち、修正版があるものを見つけたら失敗する (次の deploy の step は動かない)。
+      # Artifact Registry には、認証で得たアクセストークンを、一時の docker の設定 (DOCKER_CONFIG) に、イメージの置き場のホストだけに書いて渡す
+      # (TRIVY_USERNAME・TRIVY_PASSWORD は、脆弱性の DB や Java DB など、Trivy が繋ぐすべての置き場に Basic 認証で送るため使わない。引数・ログにも出さない)。
+      # 脆弱性の DB は、Docker Hub・GHCR の rate limit を避けるため、mirror.gcr.io から取る
+      - name: "イメージを検査する (Trivy)"
+        id: scan
+        env:
+          IMAGE: ${{ inputs.image }}
+          IGNORE_FILE: ${{ steps.ignore.outputs.file }}
+          ACCESS_TOKEN: ${{ steps.auth.outputs.access_token }}
+        run: |
+          # イメージの置き場のホストだけの認証情報を、$RUNNER_TEMP の一時のディレクトリ (checkout の外。0700・ファイルは 0600) に置き、終わったら消す。
+          # Trivy は、置き場のホストごとに docker の設定から認証情報を引く
+          registry_host="${IMAGE%%/*}"
+          docker_config=$(mktemp -d "$RUNNER_TEMP/trivy-docker-XXXXXX")
+          trivy_dir=""
+          trap 'rm -rf "$docker_config" "$trivy_dir"' EXIT
+          chmod 700 "$docker_config"
+          umask 077
+          auth=$(printf '%s' "oauth2accesstoken:$ACCESS_TOKEN" | base64 | tr -d '\n')
+          # base64 はトークンそのものなので、jq の引数には渡さず、jq の環境変数だけで渡す (trivy の環境には入らない)
+          AUTH="$auth" jq -n --arg host "$registry_host" '{auths: {($host): {auth: env.AUTH}}}' > "$docker_config/config.json"
+          chmod 600 "$docker_config/config.json"
+          unset auth ACCESS_TOKEN
+          export DOCKER_CONFIG="$docker_config"
+          # Trivy は、作業ディレクトリの .trivyignore (理由も期限も無い) と trivy.yaml (skip・ignore の設定) を、何も指定しないと読む。
+          # 呼び出し元のリポジトリの checkout で動かさず、空の作業ディレクトリと、この workflow が作る空の設定を、絶対パスで明示する
+          trivy_dir=$(mktemp -d "$RUNNER_TEMP/trivy-run-XXXXXX")
+          : > "$trivy_dir/trivy.yaml"
+          if [ -n "$IGNORE_FILE" ]; then
+            ignore_path="$PWD/$IGNORE_FILE"
+          else
+            ignore_path="$trivy_dir/ignore.yaml"
+            : > "$ignore_path"
+          fi
+          cd "$trivy_dir"
+          trivy --config "$trivy_dir/trivy.yaml" image --scanners vuln --severity CRITICAL,HIGH --ignore-unfixed --exit-code 1 \
+            --db-repository mirror.gcr.io/aquasec/trivy-db --java-db-repository mirror.gcr.io/aquasec/trivy-java-db --ignorefile "$ignore_path" "$IMAGE"
+
+      # 検査した digest のまま更新する。gcloud には、認証情報のファイルではなく、アクセストークンを環境変数で渡す
+      - name: "Cloud Run にデプロイする"
+        id: deploy
+        env:
+          CLOUDSDK_AUTH_ACCESS_TOKEN: ${{ steps.auth.outputs.access_token }}
+          IMAGE: ${{ inputs.image }}
+          PROJECT: ${{ inputs.project }}
+          REGION: ${{ inputs.region }}
+          SERVICE: ${{ inputs.service }}
+          JOB: ${{ inputs.job }}
+        run: |
+          if [ -n "$SERVICE" ]; then
+            gcloud run deploy "$SERVICE" --image "$IMAGE" --project "$PROJECT" --region "$REGION" --quiet
+          else
+            gcloud run jobs update "$JOB" --image "$IMAGE" --project "$PROJECT" --region "$REGION" --quiet
+          fi
+
+      - name: "結果"
+        id: summary
+        if: always()
+        env:
+          IMAGE: ${{ inputs.image }}
+          ENVIRONMENT: ${{ inputs.environment }}
+          TARGET: ${{ inputs.service || inputs.job }}
+          KIND: ${{ inputs.service && 'サービス' || 'Job' }}
+          SCAN: ${{ steps.scan.outcome }}
+          DEPLOY: ${{ steps.deploy.outcome }}
+        run: |
+          {
+            echo "### Cloud Run へのデプロイ"
+            echo
+            echo "| | |"
+            echo "|---|---|"
+            echo "| 対象 | $KIND \`$TARGET\` (Environment: \`$ENVIRONMENT\`) |"
+            echo "| イメージ | \`$IMAGE\` |"
+            echo "| 検査 (CRITICAL・HIGH) | $SCAN |"
+            echo "| デプロイ | $DEPLOY |"
+          } >> "$GITHUB_STEP_SUMMARY"
