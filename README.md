@@ -239,7 +239,7 @@ jobs:
 | `pushed` | push したら `true`、同じタグが既にあってスキップしたら `false` |
 
 - **設定の値 (Google Cloud)**: `repository`・`workload_identity_provider` は、registry の bootstrap の出力 `image_publish` (`IMAGE_REGISTRY`・`WIF_PROVIDER_NAME`) です。組織の Actions の変数 (Variables) に入れておくと、どのリポジトリからも `vars` で使えます。
-- **タグか main で指定する**: registry が WIF のトークン・IAM ロールを貸すのは、この workflow を `@refs/heads/main` か `@refs/tags/*` で使ったジョブ (ID トークンの `job_workflow_ref`) だけです。SHA で指定すると `job_workflow_ref` が `@<SHA>` になり、認証で断られます。タグはリリースのワークフローだけが作り、作り直しません。
+- **タグか main で指定する**: registry が WIF のトークン・IAM ロールを貸すのは、この workflow を `@refs/heads/main` か `@refs/tags/*` で使ったジョブ (ID トークンの `job_workflow_ref`) だけです。SHA で指定すると `job_workflow_ref` が `@<SHA>` になり、認証で断られます。`v` で始まるタグを作れるのは、このリポジトリの管理者だけで、タグは動かせず、消せません ([リリース](#リリース))。
 - **やり直せる**: 同じタグが既にあれば、ビルドせずに、そのイメージの digest を出して成功します。matrix の一部が失敗したときは、同じ版でもう一度実行します。中身を変えるときは、次の版で publish します (タグは付け替えられません)。
 - **matrix の出力**: matrix のジョブの出力は 1 つにまとまるため、イメージごとの digest は、各ジョブの Summary (`docker pull <イメージ>@sha256:…`) で見ます。
 - **push できるジョブ (Google Cloud)**: push の権限は、ジョブを呼んだリポジトリの置き場にだけ付きます。付くのは、そのリポジトリの保護した main か保護したタグから、`push`・`workflow_dispatch`・`release` で、この workflow をタグか main で (SHA ではなく) 呼んだジョブだけです。ほかのブランチ・pull request・ほかのイベントや、自分の workflow で直接 push するジョブは、置き場に書けません。ほかのリポジトリの置き場にも書けません (イメージ名がぶつかる心配はありません)。AWS は、上の「push できるジョブ」のとおりです。
@@ -307,7 +307,7 @@ jobs:
 - **置き場の読み手**: Trivy が置き場からイメージを読み、Cloud Run がデプロイでイメージを引くので、次の 2 つを、registry の管理画面の「イメージ」→「SA を登録する」で、その置き場の読み手として登録しておきます。無いと、初回の実行が Trivy の認証で失敗します。
   - デプロイ用の SA (`service_account`)
   - アプリのプロジェクトの Cloud Run のサービスエージェント (`service-<プロジェクト番号>@serverless-robot-prod.iam.gserviceaccount.com`)
-- **タグで呼ぶ**: デプロイ用の SA を借りられるのは、この workflow をリリースタグ (`@refs/tags/v…`) で使い、GitHub の Environment を通したジョブだけです (ID トークンの `job_workflow_ref` と `environment`)。SHA で指定すると `job_workflow_ref` が `@<SHA>` になり、借りられません。`main` を指定しても借りられません。Environment は、`development` 以外は `main` からだけ借りられます。
+- **タグで呼ぶ**: デプロイ用の SA を借りられるのは、この workflow をリリースタグ (`@refs/tags/v…`) で使い、GitHub の Environment を通したジョブだけです (ID トークンの `job_workflow_ref` と `environment`)。SHA で指定すると `job_workflow_ref` が `@<SHA>` になり、借りられません。`main` を指定しても借りられません。Environment は、`development` 以外は `main` からだけ借りられます。`v` で始まるタグを作れるのは、このリポジトリの管理者だけです ([リリース](#リリース))。
 - **digest だけ**: `image` は `@sha256:<64 桁>` の digest だけを受け付けます。タグは付け替えられるので、検査したものと別のものがデプロイされるのを防ぐためです。
 - **止める重大度**: CRITICAL と HIGH のうち、修正版があるもの (`--ignore-unfixed`) が 1 つでもあれば、ジョブは失敗し、デプロイの step は動きません。検査は脆弱性だけです (`--scanners vuln`)。脆弱性の DB は `mirror.gcr.io/aquasec/trivy-db` から取ります。
 - **Trivy**: 版と SHA-256 を workflow に固定し、ダウンロードを確かめてから入れます。Artifact Registry へは、認証で得たアクセストークンを、イメージの置き場のホストだけを書いた一時の docker の設定 (`DOCKER_CONFIG`。`$RUNNER_TEMP` の下で、検査の後に消す) で渡します。脆弱性の DB や Java DB の置き場には、トークンを送りません (引数・ログにも出しません)。Java DB は `mirror.gcr.io/aquasec/trivy-java-db` に固定します。
@@ -462,8 +462,15 @@ bash tests/deploy_test.sh
 
 ### リリース
 
-Actions → 📦 リリース (`release.yml`) を、main で `version: vX.Y.Z` を指定して実行します。タグは手で作りません。
+管理者が、main のコミットに `vX.Y.Z` のタグを付けます。タグが付くと、📦 リリース (`release.yml`) が動きます。
 
-- main の先頭にタグを付け、helper のバイナリ・`SHA256SUMS`・build provenance を付けた Release を作ります。
-- 一度出した版は作り直しません。既にあるタグを指定すると失敗します。中身を直すときは、次の版を出してください。
+```sh
+gh api repos/theindiehacker/registry-action/git/refs -f ref=refs/tags/vX.Y.Z \
+  -f sha="$(gh api repos/theindiehacker/registry-action/commits/main --jq .sha)"
+```
+
+- タグのコミットから、helper のバイナリ・`SHA256SUMS`・build provenance を付けた Release を作ります。workflow はタグを作りません (`gh release create --verify-tag`)。
+- `vX.Y.Z` の形でないタグと、main に無いコミットのタグからは、Release を作らずに失敗します。
+- **タグを作れるのは管理者だけ**: `v` で始まるタグは、このリポジトリのルールセット「🔒 リリースタグの作成は管理者だけ」で、管理者 (リポジトリの admin) だけが作れます (組織の App・ワークフローの `GITHUB_TOKEN` も作れません)。deploy.yml は、`v` で始まるタグで呼んだジョブにだけデプロイ用の SA が貸されるので、タグを作れると、検査を飛ばす deploy.yml を通せてしまうためです。組織のルールセット「🔒 リリースタグの変更禁止」で、タグは動かすことも消すこともできません。付け間違えたタグも消せないので、付ける前にコミットを確かめてください。
+- 一度出した版は作り直しません。Release が既にある版は失敗します。中身を直すときは、次の版を出してください。
 - 利用者は SHA で固定するので、Release の画面に出るタグのコミット SHA を案内します。
