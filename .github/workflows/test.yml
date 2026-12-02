@@ -113,7 +113,7 @@ jobs:
         run: bash tests/uv_test.sh
 
   uv-real:
-    name: "ID トークンで、本物の registry から uv add できる"
+    name: "ID トークンで、本物の registry の Python の index を読める"
     # fork からの PR では ID トークンを取得できないため動かさない
     if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
@@ -127,11 +127,6 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: "uv を入れる"
-        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d  # v10.4.0
-        with:
-          enable-cache: false
-
       # self-repository の形 ($/) は、actionlint・ghalint がまだ読めないため、./ にする
       - name: "registry の資格情報を uv に渡す"
         uses: ./uv
@@ -139,26 +134,14 @@ jobs:
           host: registry.theindiehacker.io
 
       # registry.theindiehacker.io は、theindiehacker の組織のワークフローの ID トークンを受け付ける。
-      # hello-registry は、registry.theindiehacker.io のリポジトリが上げている見本のパッケージ
-      - name: "本物の registry から uv add して、import する"
-        working-directory: ${{ runner.temp }}
+      # 本番に置いたパッケージに頼らないよう、uv が index に送る資格情報 (UV_INDEX_INTERNAL_*) で、index の一覧を読めることを確かめる
+      - name: "uv の資格情報で、本物の registry の index を読む"
         run: |
-          mkdir -p uv-e2e && cd uv-e2e
-          uv init --bare --name uv-e2e --python 3.13
-          cat >> pyproject.toml <<'EOF'
-
-          [[tool.uv.index]]
-          name = "internal"
-          url = "https://registry.theindiehacker.io/python/simple/"
-          explicit = true
-
-          [tool.uv.sources]
-          hello-registry = { index = "internal" }
-          EOF
-          uv add hello-registry
-          test "$(uv run python -c 'import hello_registry; print(hello_registry.hello())')" = "hello"
-          grep -q 'registry.theindiehacker.io/python/' uv.lock
-          echo "OK: registry から hello-registry を入れて、import できた"
+          url="https://registry.theindiehacker.io/python/simple/"
+          test "$(curl -sS -o /dev/null -w '%{http_code}' "$url")" = 401
+          printf 'user = "%s:%s"\n' "$UV_INDEX_INTERNAL_USERNAME" "$UV_INDEX_INTERNAL_PASSWORD" |
+            curl -fsS --config - -o /dev/null "$url"
+          echo "OK: 資格情報が無ければ 401、uv の資格情報なら index を読めた"
 
   upload-real:
     name: "本物の registry が、pull_request の ID トークンでは上げさせない (403)"
