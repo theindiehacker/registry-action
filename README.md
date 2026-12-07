@@ -7,7 +7,7 @@ Action は Terraform の [credentials helper](https://developer.hashicorp.com/te
 - registry のホスト名を `host` に書きます (必須)。
 - PC では、この helper ではなく `terraform login <host>` を使います ([PC から helper を消す](#-pc-から-helper-を消す))。
 - モジュールを registry に上げる reusable workflow もあります ([モジュールの upload](#-モジュールの-upload))。
-- Docker イメージを会社の Artifact Registry (Google Cloud) か ECR (AWS) に push する reusable workflow もあります ([Docker イメージの publish](#-docker-イメージの-publish))。
+- Docker イメージを Trivy で検査し、通ったときだけ、会社の Artifact Registry (Google Cloud) か ECR (AWS) に push する reusable workflow もあります ([Docker イメージの publish](#-docker-イメージの-publish))。
 - イメージを検査して Cloud Run にデプロイする reusable workflow もあります ([Cloud Run へのデプロイ](#-cloud-run-へのデプロイ))。
 - registry の Python のパッケージを uv で取得・公開するための Action もあります ([Python のパッケージ (uv)](#-python-のパッケージ-uv))。
 
@@ -150,7 +150,7 @@ module "network" {
 
 ## 🐳 Docker イメージの publish
 
-`.github/workflows/publish.yml` は、Docker イメージをビルドして、会社の Artifact Registry (Google Cloud) か ECR (AWS) に push する reusable workflow です。`cloud` で選びます (既定は `google`)。認証は GitHub の OIDC で、鍵は要りません。
+`.github/workflows/publish.yml` は、Docker イメージをビルドして [Trivy](https://trivy.dev/) で検査し、**通ったときだけ**、会社の Artifact Registry (Google Cloud) か ECR (AWS) に push する reusable workflow です。`cloud` で選びます (既定は `google`)。認証は GitHub の OIDC で、鍵は要りません。
 
 ### Google Cloud (Artifact Registry)
 
@@ -185,7 +185,7 @@ jobs:
     permissions:
       contents: read
       id-token: write  # WIF に要る
-    uses: theindiehacker/registry-action/.github/workflows/publish.yml@v6.0.0  # SHA では借りられない (下の注意)
+    uses: theindiehacker/registry-action/.github/workflows/publish.yml@v7.0.0  # SHA では借りられない (下の注意)
     with:
       image: ${{ matrix.image }}
       version: ${{ inputs.version }}
@@ -231,6 +231,7 @@ jobs:
 | `workload_identity_provider` | (`google` で必須) | WIF のプロバイダー |
 | `aws_role_arn` | (`aws` で必須) | push の IAM ロールの ARN |
 | `annotations` | なし | manifest に付ける OCI の annotation。1 行に 1 つ `key=value` (下の「annotation」) |
+| `ignore_file` | `.trivyignore.yaml` | 検査から外すものを書いた Trivy の YAML (リポジトリの中の相対パス)。下の「検査」 |
 
 | 出力 | 説明 |
 |---|---|
@@ -241,10 +242,13 @@ jobs:
 - **設定の値 (Google Cloud)**: `repository`・`workload_identity_provider` は、registry の bootstrap の出力 `image_publish` (`IMAGE_REGISTRY`・`WIF_PROVIDER_NAME`) です。組織の Actions の変数 (Variables) に入れておくと、どのリポジトリからも `vars` で使えます。
 - **タグか main で指定する**: registry が WIF のトークン・IAM ロールを貸すのは、この workflow を `@refs/heads/main` か `@refs/tags/*` で使ったジョブ (ID トークンの `job_workflow_ref`) だけです。SHA で指定すると `job_workflow_ref` が `@<SHA>` になり、認証で断られます。`v` で始まるタグを作れるのは、このリポジトリの管理者だけで、タグは動かせず、消せません ([リリース](#リリース))。
 - **やり直せる**: 同じタグが既にあれば、ビルドせずに、そのイメージの digest を出して成功します。matrix の一部が失敗したときは、同じ版でもう一度実行します。中身を変えるときは、次の版で publish します (タグは付け替えられません)。
+- **検査**: ビルドしたイメージを、push する前に runner の Docker に置いて、Trivy で検査します。条件は deploy.yml と同じです。CRITICAL と HIGH のうち、修正版があるもの (`--ignore-unfixed`) が 1 つでもあれば、push せずに失敗します。push しないので、直してから同じ版でやり直せます。検査から外すときは、deploy.yml と同じ `.trivyignore.yaml` (`ignore_file`) に、理由と期限を付けて書きます (書き方は [Cloud Run へのデプロイ](#-cloud-run-へのデプロイ)の「検査から外す」)。同じタグが既にあってスキップしたときは、検査しません。
+- **検査したものを push する**: push は、検査したものと同じ引数で、ビルドのキャッシュから作り直して行います。push したイメージのレイヤー (diff_id) が、検査したものと違うとき (`ADD` の URL の中身が変わって、キャッシュが外れたときなど) は、失敗します。このときは、そのタグを使わず、次の版で publish します。
 - **matrix の出力**: matrix のジョブの出力は 1 つにまとまるため、イメージごとの digest は、各ジョブの Summary (`docker pull <イメージ>@sha256:…`) で見ます。
 - **push できるジョブ (Google Cloud)**: push の権限は、ジョブを呼んだリポジトリの置き場にだけ付きます。付くのは、そのリポジトリの保護した main か保護したタグから、`push`・`workflow_dispatch`・`release` で、この workflow をタグか main で (SHA ではなく) 呼んだジョブだけです。ほかのブランチ・pull request・ほかのイベントや、自分の workflow で直接 push するジョブは、置き場に書けません。ほかのリポジトリの置き場にも書けません (イメージ名がぶつかる心配はありません)。AWS は、上の「push できるジョブ」のとおりです。
 - **置き場の確かめ**: ビルドの前に、Artifact Registry の API で `repo-<リポジトリの番号>` を読みます。読めない (404・403) ときは、registry の管理画面の「イメージ」で置き場を作るか、保護した main か保護したタグから、この workflow をタグか main で (SHA ではなく) 呼んでいるかを確かめるよう案内して失敗します。SHA で呼ぶと、WIF のトークンは得られても、置き場に書く権限が付かず、403 になります。
 - **トークン**: ID トークンと WIF のトークンは、ログに出しません (mask)。認証情報のファイルを、ビルドのコンテキスト (checkout) に置きません (WIF のトークンは、step の出力で、置き場の確かめとログインの step にだけ渡します)。STS が一時的に失敗したとき (繋がらない・429・5xx) は、3 回まで試します。
+- **v6 から v7 へ**: push の前に Trivy で検査するようになり、修正版のある CRITICAL・HIGH があると、v6 で push できたイメージも失敗します。直せない・影響しない脆弱性は、`.trivyignore.yaml` に理由と期限を付けて書きます。それ以外の入力と出力は v6 と同じです。
 - **v5 から v6 へ**: `service_account` の入力はなくなりました。`repository` は、リポジトリまで書く形 (`<リージョン>-docker.pkg.dev/<プロジェクト>/<リポジトリ>`) から、`image_publish` の `IMAGE_REGISTRY` (`<リージョン>-docker.pkg.dev/<プロジェクト>`) に変わり、v5 の形のままだと、置き場の形を案内して失敗します。イメージの置き場も、`dist` から `repo-<リポジトリの番号>` に変わります (出力 `image` の形も同じく変わるので、`docker pull` の先を使っている側も直します)。`dist` に push し続けるときは、v5 のままにします。
 - **annotation**: `annotations` を渡すと、`docker-container` のビルダーで、manifest に annotation を付け、provenance を付けずに 1 枚の manifest で push します ([App Lifecycle Manager の雛形](https://docs.cloud.google.com/app-lifecycle-manager/create-upload-blueprint)と同じ形)。key は英数字と `.` `_` `-` だけ、値に `,` `"` と制御文字は使えません。渡さなければ、今までと同じです
   ```yaml
@@ -276,7 +280,7 @@ jobs:
     permissions:
       contents: read
       id-token: write
-    uses: theindiehacker/registry-action/.github/workflows/publish.yml@v6.0.0
+    uses: theindiehacker/registry-action/.github/workflows/publish.yml@v7.0.0
     with:
       image: api
       version: ${{ github.sha }}
@@ -293,7 +297,7 @@ jobs:
       contents: read
       id-token: write  # WIF に要る
     # SHA ではなくリリースタグで呼ぶ (下の「タグで呼ぶ」)
-    uses: theindiehacker/registry-action/.github/workflows/deploy.yml@v6.0.0
+    uses: theindiehacker/registry-action/.github/workflows/deploy.yml@v7.0.0
     with:
       workload_identity_provider: ${{ vars.WIF_PROVIDER_NAME }}
       service_account: ${{ vars.DEPLOY_SERVICE_ACCOUNT_EMAIL }}
@@ -311,7 +315,7 @@ jobs:
 - **digest だけ**: `image` は `@sha256:<64 桁>` の digest だけを受け付けます。タグは付け替えられるので、検査したものと別のものがデプロイされるのを防ぐためです。
 - **止める重大度**: CRITICAL と HIGH のうち、修正版があるもの (`--ignore-unfixed`) が 1 つでもあれば、ジョブは失敗し、デプロイの step は動きません。検査は脆弱性だけです (`--scanners vuln`)。脆弱性の DB は `mirror.gcr.io/aquasec/trivy-db` から取ります。
 - **Trivy**: 版と SHA-256 を workflow に固定し、ダウンロードを確かめてから入れます。Artifact Registry へは、認証で得たアクセストークンを、イメージの置き場のホストだけを書いた一時の docker の設定 (`DOCKER_CONFIG`。`$RUNNER_TEMP` の下で、検査の後に消す) で渡します。脆弱性の DB や Java DB の置き場には、トークンを送りません (引数・ログにも出しません)。Java DB は `mirror.gcr.io/aquasec/trivy-java-db` に固定します。
-- **検査から外す**: 直せない・影響しない脆弱性は、呼び出し元のリポジトリの `.trivyignore.yaml` (`ignore_file`) に書きます。ファイルが無ければ何も外しません。どの項目 (`vulnerabilities`・`misconfigurations`・`secrets`・`licenses`) にも、`statement` (理由) と `expired_at` (期限。`YYYY-MM-DD`) が要り、足りなければ検査の前に失敗します。期限を過ぎた項目は、Trivy が外しません。`ignore_file` は、拡張子が `.yaml` か `.yml` で、先頭のキーが `vulnerabilities`・`misconfigurations`・`secrets`・`licenses` だけの YAML にします (Trivy は拡張子で形を決めるため、それ以外は断ります)。`expired_at` は `YYYY-MM-DD` だけで、引用符で囲まずに書きます (`"2026-12-31"` は、Trivy が RFC 3339 として読めないため断ります)。空のファイルは、何も外さない設定として通ります。Trivy は、呼び出し元のリポジトリの `.trivyignore`・`trivy.yaml` を読みません (空の作業ディレクトリで、空の設定を明示して動かします)。
+- **検査から外す**: 直せない・影響しない脆弱性は、呼び出し元のリポジトリの `.trivyignore.yaml` (`ignore_file`) に書きます。ファイルが無ければ何も外しません。どの項目 (`vulnerabilities`・`misconfigurations`・`secrets`・`licenses`) にも、`statement` (理由) と `expired_at` (期限。`YYYY-MM-DD`) が要り、足りなければ検査の前に失敗します。期限を過ぎた項目は、Trivy が外しません。`ignore_file` は、拡張子が `.yaml` か `.yml` で、先頭のキーが `vulnerabilities`・`misconfigurations`・`secrets`・`licenses` だけの YAML にします (Trivy は拡張子で形を決めるため、それ以外は断ります)。`expired_at` は `YYYY-MM-DD` だけで、引用符で囲まずに書きます (`"2026-12-31"` は、Trivy が RFC 3339 として読めないため断ります)。空のファイルは、何も外さない設定として通ります。Trivy は、呼び出し元のリポジトリの `.trivyignore`・`trivy.yaml` を読みません (空の作業ディレクトリで、空の設定を明示して動かします)。publish.yml も、同じファイルを同じ確かめで読みます。
   ```yaml
   # .trivyignore.yaml
   vulnerabilities:
@@ -453,7 +457,7 @@ bash tests/upload_test.sh
 # uv の認証の Action (python3・jq・yq・curl が要る。偽の ID トークンの発行元で動かす)
 bash tests/uv_test.sh
 
-# イメージの publish の reusable workflow (docker・jq・yq・python3・curl が要る。ローカルの registry:2 と偽の aws コマンドで動かす)
+# イメージの publish の reusable workflow (docker・jq・yq・python3・curl が要る。ローカルの registry:2 と偽の aws・trivy コマンドで動かす)
 bash tests/publish_test.sh
 
 # Cloud Run へのデプロイの reusable workflow (jq・yq・tar・sha256sum が要る。偽の trivy・gcloud・curl で動かす)
