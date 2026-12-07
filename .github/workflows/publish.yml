@@ -1,13 +1,14 @@
 name: "🐳 イメージの publish"
 
-# プロバイダーのリポジトリが呼ぶ reusable workflow。Docker イメージをビルドして、会社の Artifact Registry (Google Cloud) か ECR (AWS) に push する。
+# プロバイダーのリポジトリが呼ぶ reusable workflow。Docker イメージをビルドして Trivy で検査し、通ったときだけ、会社の Artifact Registry (Google Cloud) か ECR (AWS) に push する。
 # - 認証は GitHub の OIDC。Google Cloud は SA を借りず、WIF のトークン (STS) で、呼び出し元のリポジトリの置き場 (repo-<リポジトリの番号>) に直接 push する。
 #   AWS は push の IAM ロールを借りる。
 #   どちらも、この workflow (main かタグの版) を通したジョブ (job_workflow_ref) にだけ貸す。
 #   そのため、呼び出し元は、この workflow を SHA ではなくタグか main で指定する (SHA だと job_workflow_ref が @<SHA> になり、借りられない)
 # - Google Cloud の置き場は、registry の管理画面の「イメージ」で作る。無ければ、ビルドする前に、作り方を案内して失敗する
-# - 同じタグが既にあれば、ビルドせずに、そのイメージの digest を出す (途中で失敗したときに、同じ版でやり直せる)
-# - 処理の中身は tests/publish_test.sh が、step を抜き出してローカルの registry で確かめる
+# - 同じタグが既にあれば、ビルドせずに、そのイメージの digest を出す (途中で失敗したときに、同じ版でやり直せる)。このときは検査しない
+# - 検査は deploy.yml と同じ条件。CRITICAL・HIGH (修正版のあるもの) を見つけたら、push せずに失敗する
+# - 処理の中身は tests/publish_test.sh が、step を抜き出してローカルの registry と偽の trivy で確かめる
 on:
   workflow_call:
     inputs:
@@ -58,6 +59,11 @@ on:
         required: false
         type: string
         default: ""
+      ignore_file:
+        description: "検査から外すものを書いた Trivy の YAML (リポジトリの中の相対パス)。ファイルが無ければ何も外さない"
+        required: false
+        type: string
+        default: ".trivyignore.yaml"
     outputs:
       digest:
         description: "イメージの digest (sha256:…)。スキップしたときは、既にあるイメージの digest"
@@ -101,6 +107,7 @@ jobs:
           REPOSITORY_ID: ${{ github.repository_id }}  # 呼び出し元のリポジトリの番号
           AWS_ROLE_ARN: ${{ inputs.aws_role_arn }}
           ANNOTATIONS: ${{ inputs.annotations }}
+          IGNORE_FILE: ${{ inputs.ignore_file }}
         run: |
           # annotation は 1 行に 1 つ key=value (空の行は飛ばす)。buildx の --annotation に渡すため、key は英数字と . _ - だけにし、値には , " と制御文字を入れさせない
           annotation_pattern='^[A-Za-z0-9]([A-Za-z0-9._-]*[A-Za-z0-9])?=[^,"[:cntrl:]]*$'
@@ -119,6 +126,19 @@ jobs:
               exit 1
             fi
           done
+          # ignore_file は、リポジトリの中だけ (checkout の外のファイルで、検査から外させない)。
+          # - 拡張子は .yaml か .yml だけ (Trivy は拡張子で形を決め、ほかは 1 行 1 ID の平文として読むため、理由と期限の確かめをすり抜ける)
+          # - - で始めない (コマンドのオプションとして読まれないように)
+          if [[ -n "$IGNORE_FILE" ]]; then
+            if [[ "$IGNORE_FILE" == /* || "$IGNORE_FILE" == "~"* || "$IGNORE_FILE" == -* || "/$IGNORE_FILE/" == *"/../"* ]]; then
+              echo "::error::ignore_file には、リポジトリの中の相対パス (.. を含まず、- で始まらない) を書いてください: $IGNORE_FILE"
+              exit 1
+            fi
+            if ! [[ "$IGNORE_FILE" =~ \.ya?ml$ ]]; then
+              echo "::error::ignore_file の拡張子は .yaml か .yml にしてください: $IGNORE_FILE"
+              exit 1
+            fi
+          fi
           # Docker のイメージ名の形 (大文字は使えない)
           if ! [[ "$IMAGE" =~ ^[a-z0-9]+([._-][a-z0-9]+)*(/[a-z0-9]+([._-][a-z0-9]+)*)*$ ]]; then
             echo "::error::image には、小文字・数字と区切り (. _ - /) だけのイメージ名を書いてください (タグは version に書く): $IMAGE"
@@ -379,6 +399,88 @@ jobs:
         with:
           persist-credentials: false
 
+      # Trivy が読む前に、期限と理由の無い設定を断る (理由の無い除外や、いつまでも続く除外を残さない)
+      - name: "検査から外す設定を確かめる"
+        id: ignore
+        if: steps.exists.outputs.exists == 'false'
+        env:
+          IGNORE_FILE: ${{ inputs.ignore_file }}
+        run: |
+          if [ -z "$IGNORE_FILE" ] || [ ! -e "$IGNORE_FILE" ]; then
+            echo "検査から外すものはありません ($IGNORE_FILE が無い)"
+            echo "file=" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # シンボリックリンクは、リポジトリの外のファイルを指せるため断る
+          if [ -L "$IGNORE_FILE" ] || [ ! -f "$IGNORE_FILE" ]; then
+            echo "::error::$IGNORE_FILE は、シンボリックリンクでない通常のファイルにしてください"
+            exit 1
+          fi
+          # 先頭が、vulnerabilities・misconfigurations・secrets・licenses だけの map であること (ほかのキーは、Trivy が読んでも、ここで確かめられない)
+          # (空のファイル・コメントだけのファイルは、何も外さない設定として通す)
+          if ! keys=$(yq -r '(. // {}) | keys | .[]' "$IGNORE_FILE"); then
+            echo "::error file=$IGNORE_FILE::YAML の map (vulnerabilities・misconfigurations・secrets・licenses) として読めません"
+            exit 1
+          fi
+          while IFS= read -r key; do
+            case "$key" in
+              vulnerabilities | misconfigurations | secrets | licenses | "") ;;
+              *)
+                echo "::error file=$IGNORE_FILE::使えないキーです (vulnerabilities・misconfigurations・secrets・licenses だけ): $key"
+                exit 1
+                ;;
+            esac
+          done <<< "$keys"
+          # どの項目にも、statement (理由) と expired_at (期限。YYYY-MM-DD) を要求する。
+          # 1 項目 1 行 "<section>|<statement の長さ>|<expired_at の長さ>|<expired_at>|<id>" にして、bash で確かめる
+          # (yq は python 版と mikefarah 版の両方で動く書き方にする)
+          if ! items=$(yq -r '
+            (.vulnerabilities[]? | select(. != null) | "vulnerabilities|\(.statement | length)|\(.expired_at | length)|\(.expired_at)|\(.id)"),
+            (.misconfigurations[]? | select(. != null) | "misconfigurations|\(.statement | length)|\(.expired_at | length)|\(.expired_at)|\(.id)"),
+            (.secrets[]? | select(. != null) | "secrets|\(.statement | length)|\(.expired_at | length)|\(.expired_at)|\(.id)"),
+            (.licenses[]? | select(. != null) | "licenses|\(.statement | length)|\(.expired_at | length)|\(.expired_at)|\(.id)")
+          ' "$IGNORE_FILE"); then
+            echo "::error file=$IGNORE_FILE::各項目は、YAML の map の一覧にしてください"
+            exit 1
+          fi
+          invalid=0
+          # 引用符で囲んだ日付 ("2026-12-31") は、Trivy が RFC 3339 の時刻として読めず断るため、ここでも断る
+          if grep -Eq '^[[:space:]-]*expired_at:[[:space:]]*["'"'"']' "$IGNORE_FILE"; then
+            echo "::error file=$IGNORE_FILE::expired_at は、引用符で囲まずに書いてください (expired_at: 2026-12-31)"
+            invalid=1
+          fi
+          while IFS='|' read -r section statement_length expired_length expired_at id; do
+            # mikefarah 版の yq は、空の一覧からも、中身の空の行を 1 つ返すことがあるため飛ばす (本物の項目は、statement の長さが数字で入る)
+            if [ -z "$section" ] || [ -z "$statement_length" ]; then continue; fi
+            if [ "$statement_length" = "0" ] || [ "$expired_length" != "10" ] || ! [[ "$expired_at" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]; then
+              echo "::error file=$IGNORE_FILE::検査から外す項目には、statement (理由) と expired_at (期限。YYYY-MM-DD) が要ります: $section: $id"
+              invalid=1
+            fi
+          done <<< "$items"
+          if [ "$invalid" = "1" ]; then
+            exit 1
+          fi
+          echo "file=$IGNORE_FILE" >> "$GITHUB_OUTPUT"
+
+      # 版を固定し、ダウンロードしたファイルの SHA-256 を確かめてから入れる (版を上げるときは、版と SHA-256 を一緒に直す。
+      # SHA-256 は、リリースの trivy_<版>_checksums.txt の trivy_<版>_Linux-64bit.tar.gz の行)
+      - name: "Trivy を入れる"
+        id: trivy
+        if: steps.exists.outputs.exists == 'false'
+        env:
+          TRIVY_VERSION: "0.76.2"
+          TRIVY_SHA256: "bc0fc726e017b8927a62b2d3531d7a84ee01769daf5c99ed866dced54089fdbf"
+        run: |
+          archive="$RUNNER_TEMP/trivy.tar.gz"
+          curl -fsSL --retry 3 -o "$archive" "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
+          if ! echo "$TRIVY_SHA256  $archive" | sha256sum -c --quiet -; then
+            echo "::error::Trivy ${TRIVY_VERSION} の SHA-256 が合いません。ダウンロードを信用できないため、検査せずに止めます"
+            exit 1
+          fi
+          mkdir -p "$RUNNER_TEMP/trivy-bin"
+          tar -xzf "$archive" -C "$RUNNER_TEMP/trivy-bin" trivy
+          echo "$RUNNER_TEMP/trivy-bin" >> "$GITHUB_PATH"
+
       # annotation を付けるときは、App Lifecycle Manager の docs と同じく docker-container のビルダーを使う
       # (docker のドライバは、Docker の image store によっては manifest に annotation を付けられない)
       - name: "annotation 用のビルダーを用意する"
@@ -388,8 +490,9 @@ jobs:
         with:
           driver: docker-container
 
-      - name: "ビルドして push する"
-        id: build
+      # push はせず、runner の Docker にだけ置く。build は、ここで書いた引数でキャッシュから作り直して push する
+      - name: "ビルドする"
+        id: load
         if: steps.exists.outputs.exists == 'false'
         env:
           IMAGE: ${{ steps.check.outputs.image }}
@@ -410,11 +513,8 @@ jobs:
               exit 1
             fi
           done
-          metadata="$RUNNER_TEMP/build-metadata.json"
           args=(
-            --push
             --tag "$IMAGE:$VERSION"
-            --metadata-file "$metadata"
             --file "$dockerfile"
             --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
             --label "org.opencontainers.image.revision=$GITHUB_SHA"
@@ -430,10 +530,58 @@ jobs:
             annotated=true
           done <<< "$ANNOTATIONS"
           if [ "$annotated" = "true" ]; then args+=(--provenance=false); fi
-          docker buildx build "${args[@]}" "$CONTEXT"
+          args+=("$CONTEXT")
+          printf '%s\0' "${args[@]}" > "$RUNNER_TEMP/build-args"
+          docker buildx build --load "${args[@]}"
+          # 検査した中身と push する中身を比べるため、レイヤー (diff_id) を残す
+          layers=$(docker image inspect --format '{{json .RootFS.Layers}}' "$IMAGE:$VERSION" | jq -c .)
+          { echo "ref=$IMAGE:$VERSION"; echo "layers=$layers"; } >> "$GITHUB_OUTPUT"
+
+      # CRITICAL・HIGH のうち、修正版があるものを見つけたら失敗する (次の push の step は動かない)。条件は deploy.yml の scan と同じ。
+      # イメージは runner の Docker から読むので、registry の認証情報 (DOCKER_CONFIG) は Trivy に渡さない
+      - name: "イメージを検査する (Trivy)"
+        id: scan
+        if: steps.exists.outputs.exists == 'false'
+        env:
+          REF: ${{ steps.load.outputs.ref }}
+          IGNORE_FILE: ${{ steps.ignore.outputs.file }}
+        run: |
+          trivy_dir=$(mktemp -d "$RUNNER_TEMP/trivy-run-XXXXXX")
+          trap 'rm -rf "$trivy_dir"' EXIT
+          mkdir "$trivy_dir/docker-config"
+          # Trivy は、作業ディレクトリの .trivyignore (理由も期限も無い) と trivy.yaml (skip・ignore の設定) を、何も指定しないと読む。
+          # 呼び出し元のリポジトリの checkout で動かさず、空の作業ディレクトリと、この workflow が作る空の設定を、絶対パスで明示する
+          : > "$trivy_dir/trivy.yaml"
+          if [ -n "$IGNORE_FILE" ]; then
+            ignore_path="$PWD/$IGNORE_FILE"
+          else
+            ignore_path="$trivy_dir/ignore.yaml"
+            : > "$ignore_path"
+          fi
+          cd "$trivy_dir"
+          DOCKER_CONFIG="$trivy_dir/docker-config" trivy --config "$trivy_dir/trivy.yaml" image --image-src docker --scanners vuln --severity CRITICAL,HIGH --ignore-unfixed --exit-code 1 \
+            --db-repository mirror.gcr.io/aquasec/trivy-db --java-db-repository mirror.gcr.io/aquasec/trivy-java-db --ignorefile "$ignore_path" "$REF"
+
+      # 検査したものと同じ引数で、キャッシュから作り直して push する
+      - name: "push する"
+        id: build
+        if: steps.exists.outputs.exists == 'false'
+        env:
+          IMAGE: ${{ steps.check.outputs.image }}
+          LAYERS: ${{ steps.load.outputs.layers }}
+        run: |
+          mapfile -d '' -t args < "$RUNNER_TEMP/build-args"
+          metadata="$RUNNER_TEMP/build-metadata.json"
+          docker buildx build --push --metadata-file "$metadata" "${args[@]}"
           digest=$(jq -r '."containerimage.digest" // empty' "$metadata")
           if ! [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
             echo "::error::push したイメージの digest を読めません"
+            exit 1
+          fi
+          # キャッシュが外れて作り直しになると (ADD の URL の中身が変わったなど)、検査していない中身を push しうる
+          pushed=$(docker buildx imagetools inspect "$IMAGE@$digest" --format '{{json .Image.RootFS.DiffIDs}}' | jq -c .)
+          if [ "$pushed" != "$LAYERS" ]; then
+            echo "::error::push したイメージ ($IMAGE@$digest) のレイヤーが、検査したものと違います。このタグは使わず、次の版で publish してください"
             exit 1
           fi
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
@@ -445,7 +593,7 @@ jobs:
           DIGEST: ${{ steps.exists.outputs.digest || steps.build.outputs.digest }}
           PUSHED: ${{ steps.exists.outputs.exists == 'false' }}
         run: |
-          if [ "$PUSHED" = "true" ]; then result="push しました"; else result="既にあるため、スキップしました"; fi
+          if [ "$PUSHED" = "true" ]; then result="Trivy の検査 (CRITICAL・HIGH) を通して、push しました"; else result="既にあるため、スキップしました"; fi
           {
             echo "### 🐳 $IMAGE:$VERSION"
             echo

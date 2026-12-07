@@ -2,11 +2,13 @@
 # publish.yml (イメージの publish の reusable workflow) の step を抜き出し、ローカルの registry (registry:2) で動かして確かめる。
 # Google Cloud の認証 (ID トークン → STS) と置き場の確かめは、偽の HTTP サーバーで確かめる。AWS の認証 (OIDC で IAM ロールを借りる) は確かめない (本物のクラウドが要るため)。
 # docker login は、ローカルの registry と、偽の aws コマンドで確かめる。
+# Trivy は偽のコマンドで、引数と、ビルドしたイメージを runner の Docker から読めるかを確かめる。
 # 要るもの: docker・jq・yq (python の yq でも mikefarah の yq v4 でも通る書き方)・curl・python3。使い方: bash tests/publish_test.sh
 set -euo pipefail
 
 root=$(cd "$(dirname "$0")/.." && pwd)
 workflow="$root/.github/workflows/publish.yml"
+deploy_workflow="$root/.github/workflows/deploy.yml"
 work=$(mktemp -d)
 : "${work:?}"
 port=${REGISTRY_PORT:-5000}
@@ -16,6 +18,7 @@ failures=0
 
 cleanup() {
   docker rm -f "$container" > /dev/null 2>&1 || true
+  docker image ls -q "$registry/test/apps/sample" | xargs -r docker image rm -f > /dev/null 2>&1 || true
   docker buildx rm "publish-test-builder-$$" > /dev/null 2>&1 || true
   rm -rf "$work"
 }
@@ -66,7 +69,7 @@ fail() {
 
 wif=projects/123/locations/global/workloadIdentityPools/github/providers/github
 check_env=(IMAGE=sample VERSION=v1.0.0 REPOSITORY=asia-northeast1-docker.pkg.dev/my-project REPOSITORY_ID=424242 CONTEXT=. FILE=
-  CLOUD=google WORKLOAD_IDENTITY_PROVIDER="$wif" AWS_ROLE_ARN= ANNOTATIONS=)
+  CLOUD=google WORKLOAD_IDENTITY_PROVIDER="$wif" AWS_ROLE_ARN= ANNOTATIONS= IGNORE_FILE=.trivyignore.yaml)
 ecr=123456789012.dkr.ecr.ap-northeast-1.amazonaws.com
 aws_env=(IMAGE=sample VERSION=v1.0.0 REPOSITORY="$ecr/apps" REPOSITORY_ID=424242 CONTEXT=. FILE=
   CLOUD=aws WORKLOAD_IDENTITY_PROVIDER= AWS_ROLE_ARN=arn:aws:iam::123456789012:role/image-publish)
@@ -133,13 +136,33 @@ for bad in \
   "CLOUD=" \
   "CLOUD=azure" \
   "WORKLOAD_IDENTITY_PROVIDER=" \
-  "REPOSITORY=$ecr/apps"; do
+  "REPOSITORY=$ecr/apps" \
+  "IGNORE_FILE=/etc/trivy.yaml" \
+  "IGNORE_FILE=../trivy.yaml" \
+  "IGNORE_FILE=--config.yaml" \
+  "IGNORE_FILE=.trivyignore" \
+  "IGNORE_FILE=ignore.txt"; do
   if run_step check "${check_env[@]}" "$bad" > /dev/null 2>&1; then
     fail "check: $bad を受け付けた"
   else
     pass "check: $bad を断る"
   fi
 done
+
+for good in "IGNORE_FILE=" "IGNORE_FILE=config/trivy.yml"; do
+  if run_step check "${check_env[@]}" "$good" > /dev/null; then
+    pass "check: $good を受け付ける"
+  else
+    fail "check: $good を断った"
+  fi
+done
+
+if [ "$(yq -r '.on.workflow_call.inputs.ignore_file.default' "$workflow")" = ".trivyignore.yaml" ] &&
+  [ "$(step_field check env.IGNORE_FILE)" = '${{ inputs.ignore_file }}' ]; then
+  pass "inputs: ignore_file の既定は .trivyignore.yaml で、check で確かめる"
+else
+  fail "inputs: ignore_file の既定か、check の env が違う"
+fi
 
 # v5 の形 (リポジトリまで書く) は、置き場の形を案内して失敗する
 if run_step check "${check_env[@]}" REPOSITORY=asia-northeast1-docker.pkg.dev/my-project/apps > "$work/v5.log" 2>&1; then
@@ -538,7 +561,7 @@ else
   fail "login・exists: env が違う: $(step_field login env) / $(step_field exists env)"
 fi
 
-# ---- 同じタグがあればスキップする (exists・build) ----
+# ---- 同じタグがあればスキップする (exists)・step の順と if ----
 
 mkdir -p "$work/src/app"
 cat > "$work/src/app/Dockerfile" <<'EOF'
@@ -552,7 +575,7 @@ EOF
 
 image_path="test/apps/sample"
 exists_env=(REGISTRY_URL="http://$registry" IMAGE_PATH="$image_path" VERSION=v1.0.0 AUTHORIZATION="Bearer dummy")
-build_env=(IMAGE="$registry/$image_path" VERSION=v1.0.0 CONTEXT="$work/src" FILE="$work/src/app/Dockerfile" TARGET=api
+load_env=(IMAGE="$registry/$image_path" VERSION=v1.0.0 CONTEXT="$work/src" FILE="$work/src/app/Dockerfile" TARGET=api
   GITHUB_WORKSPACE="$work/src" GITHUB_REPOSITORY=theindiehacker/example GITHUB_SHA=0123456789abcdef GITHUB_SERVER_URL=https://github.com)
 
 if run_step exists "${exists_env[@]}" > /dev/null && [ "$(output exists)" = "false" ]; then
@@ -561,22 +584,154 @@ else
   fail "exists: タグが無いのに exists=false にならない: $(cat "$work/output")"
 fi
 
-if [ "$(step_if build)" = "steps.exists.outputs.exists == 'false'" ] && [ "$(step_if checkout)" = "steps.exists.outputs.exists == 'false'" ]; then
-  pass "build・checkout は、タグが無いときだけ動く"
+# scan が失敗したら、後ろの build (push) は動かない
+for id in checkout ignore trivy load scan build; do
+  if [ "$(step_if "$id")" = "steps.exists.outputs.exists == 'false'" ]; then
+    pass "$id: タグが無いときだけ動き、if で失敗を越えない"
+  else
+    fail "$id: if が違う: $(step_if "$id")"
+  fi
+done
+if [[ "$order" == *"exists checkout ignore trivy buildx load scan build "* ]]; then
+  pass "順: checkout の後、検査から外す設定・Trivy・ビルド・検査・push の順に動く"
 else
-  fail "build・checkout の if が違う: $(step_if build) / $(step_if checkout)"
+  fail "順が違う: $order"
 fi
 
+# ---- 検査から外す設定 (ignore)・Trivy を入れる (trivy) ----
+
+# deploy.yml と同じ step にする (中身は tests/deploy_test.sh が確かめる)
+deploy_step_field() {
+  yq -r ".jobs.deploy.steps[] | select(.id == \"$1\") | .$2" "$deploy_workflow"
+}
+for id in ignore trivy; do
+  if [ "$(step_field "$id" run)" = "$(deploy_step_field "$id" run)" ] && [ "$(step_field "$id" env)" = "$(deploy_step_field "$id" env)" ]; then
+    pass "$id: run と env が deploy.yml と同じ"
+  else
+    fail "$id: run か env が deploy.yml と違う"
+  fi
+done
+
+# ---- ビルドして Docker に置く (load) ----
+
+layers_pattern='^\["sha256:[0-9a-f]{64}"(,"sha256:[0-9a-f]{64}")*\]$'
+registry_status() {
+  curl -sS -o /dev/null -w '%{http_code}' -H "Accept: application/vnd.oci.image.index.v1+json" -H "Accept: application/vnd.oci.image.manifest.v1+json" \
+    -H "Accept: application/vnd.docker.distribution.manifest.v2+json" "http://$registry/v2/$image_path/manifests/$1"
+}
+
+layers=""
+if run_step load "${load_env[@]}"; then
+  layers=$(output layers)
+  if [ "$(output ref)" = "$registry/$image_path:v1.0.0" ] && [[ "$layers" =~ $layers_pattern ]] &&
+    [ "$(docker image inspect --format '{{json .RootFS.Layers}}' "$registry/$image_path:v1.0.0" | jq -c .)" = "$layers" ]; then
+    pass "load: target を指定してビルドし、runner の Docker に置いて、ref とレイヤーを出す"
+  else
+    fail "load: 出力が違う: $(cat "$work/output")"
+  fi
+else
+  fail "load: ビルドに失敗した"
+fi
+if [ "$(registry_status v1.0.0)" = "404" ]; then
+  pass "load: registry には push しない"
+else
+  fail "load: registry に push した"
+fi
+
+# ---- 検査 (scan) ----
+
+# 偽の trivy: 引数・作業ディレクトリ・DOCKER_CONFIG とその中身・--config の中身・最後の引数のイメージを Docker から読めるかを記録し、FAKE_TRIVY_EXIT で終わる
+cat > "$work/bin/trivy" << FAKE
+#!/usr/bin/env bash
+printf '%s\n' "\$@" > "$work/trivy-args"
+pwd > "$work/trivy-cwd"
+printf '%s' "\${DOCKER_CONFIG-}" > "$work/trivy-docker-config"
+ls -A "\${DOCKER_CONFIG:-/nonexistent}" > "$work/trivy-docker-config-files" 2> /dev/null || echo missing > "$work/trivy-docker-config-files"
+ref=""
+while [ \$# -gt 0 ]; do
+  if [ "\$1" = "--config" ]; then cat "\$2" > "$work/trivy-config-content"; fi
+  ref=\$1
+  shift
+done
+if docker image inspect "\$ref" > /dev/null 2>&1; then echo yes; else echo no; fi > "$work/trivy-image-found"
+exit "\${FAKE_TRIVY_EXIT:-0}"
+FAKE
+chmod +x "$work/bin/trivy"
+scan_env=(REF="$registry/$image_path:v1.0.0" IGNORE_FILE= PATH="$work/bin:$PATH")
+
+if run_step scan "${scan_env[@]}" > "$work/scan.log" 2>&1; then
+  pass "scan: trivy が 0 を返せば通る"
+else
+  fail "scan: trivy が 0 を返したのに失敗した: $(cat "$work/scan.log")"
+fi
+args=$(tr '\n' ' ' < "$work/trivy-args")
+deploy_scan=$(deploy_step_field scan run)
+for want in "--scanners vuln" "--severity CRITICAL,HIGH" "--ignore-unfixed" "--exit-code 1" "--db-repository mirror.gcr.io/aquasec/trivy-db" "--java-db-repository mirror.gcr.io/aquasec/trivy-java-db"; do
+  if [[ "$args" == *"$want"* ]] && [[ "$deploy_scan" == *"$want"* ]]; then
+    pass "scan: deploy.yml と同じく、引数に $want がある"
+  else
+    fail "scan: 引数に $want が無いか、deploy.yml と違う: $args"
+  fi
+done
+if [[ "$args" == *" image --image-src docker "* ]] && [ "$(tail -1 "$work/trivy-args")" = "$registry/$image_path:v1.0.0" ] &&
+  [ "$(cat "$work/trivy-image-found")" = "yes" ]; then
+  pass "scan: load が置いたイメージを、runner の Docker から読む (--image-src docker)"
+else
+  fail "scan: 読むイメージが違う: $args (Docker にある: $(cat "$work/trivy-image-found"))"
+fi
+config=$(grep -xF -A1 -- '--config' "$work/trivy-args" | tail -1)
+ignorefile=$(grep -xF -A1 -- '--ignorefile' "$work/trivy-args" | tail -1)
+if [[ "$config" == "$work"/* ]] && [ ! -s "$work/trivy-config-content" ] && [[ "$ignorefile" == "$work"/* ]]; then
+  pass "scan: 設定が無ければ、workflow が作る空の --config・--ignorefile を絶対パスで渡す"
+else
+  fail "scan: --config か --ignorefile が違う: $config / $ignorefile"
+fi
+if [ "$(cat "$work/trivy-cwd")" != "$PWD" ] && [[ "$(cat "$work/trivy-cwd")" == "$work"/* ]]; then
+  pass "scan: checkout でなく、空の作業ディレクトリで動かす"
+else
+  fail "scan: 作業ディレクトリが違う: $(cat "$work/trivy-cwd")"
+fi
+docker_config=$(cat "$work/trivy-docker-config")
+if [[ "$docker_config" == "$work"/* ]] && [ ! -s "$work/trivy-docker-config-files" ]; then
+  pass "scan: registry の認証情報を渡さない (DOCKER_CONFIG は空のディレクトリ)"
+else
+  fail "scan: DOCKER_CONFIG が違う: $docker_config ($(cat "$work/trivy-docker-config-files"))"
+fi
+if [ -n "$docker_config" ] && [ ! -e "$docker_config" ]; then
+  pass "scan: 一時のディレクトリは、step の後に消える"
+else
+  fail "scan: 一時のディレクトリが残っている: $docker_config"
+fi
+run_step scan "${scan_env[@]}" IGNORE_FILE=.trivyignore.yaml > /dev/null
+if grep -qxF "$PWD/.trivyignore.yaml" "$work/trivy-args"; then
+  pass "scan: 設定があれば、その絶対パスを --ignorefile で渡す"
+else
+  fail "scan: --ignorefile が違う: $(tr '\n' ' ' < "$work/trivy-args")"
+fi
+if run_step scan "${scan_env[@]}" FAKE_TRIVY_EXIT=1 > /dev/null 2>&1; then
+  fail "scan: trivy が 1 を返したのに通った"
+else
+  pass "scan: trivy が 1 を返すと失敗する"
+fi
+if [ "$(step_field scan env.REF)" = '${{ steps.load.outputs.ref }}' ] && [ "$(step_field scan env.IGNORE_FILE)" = '${{ steps.ignore.outputs.file }}' ] &&
+  [ "$(step_field build env.LAYERS)" = '${{ steps.load.outputs.layers }}' ]; then
+  pass "scan・build: load の出力と、確かめた設定のファイルだけを使う"
+else
+  fail "scan・build: env が違う: $(step_field scan env) / $(step_field build env)"
+fi
+
+# ---- push (build) ----
+
 built=""
-if run_step build "${build_env[@]}"; then
+if run_step build IMAGE="$registry/$image_path" LAYERS="$layers"; then
   built=$(output digest)
   if [[ "$built" =~ ^sha256:[0-9a-f]{64}$ ]]; then
-    pass "build: target を指定してビルドして push し、digest を出す"
+    pass "build: load と同じ引数で push し、レイヤーが検査したものと同じなら digest を出す"
   else
     fail "build: digest が違う: $built"
   fi
 else
-  fail "build: ビルドか push に失敗した"
+  fail "build: push に失敗した"
 fi
 
 if [ -n "$built" ]; then
@@ -595,15 +750,31 @@ if [ -n "$built" ]; then
   fi
 fi
 
-# ---- annotation (buildx・build) ----
+zero_layers="[\"sha256:$(printf '0%.0s' $(seq 64))\"]"
+if run_step load "${load_env[@]}" VERSION=v1.0.4 > /dev/null 2>&1 &&
+  ! run_step build IMAGE="$registry/$image_path" LAYERS="$zero_layers" > "$work/mismatch.log" 2>&1 &&
+  grep -q "検査したものと違います" "$work/mismatch.log"; then
+  pass "build: push したイメージのレイヤーが、検査したものと違えば失敗する"
+else
+  fail "build: レイヤーが違うのに失敗しないか、案内が無い: $(cat "$work/mismatch.log")"
+fi
+
+# load で作り、build で push する。build_extra は両方に渡す (docker-container のビルダーなど)
+build_extra=()
+publish_image() {
+  run_step load "${load_env[@]}" "${build_extra[@]}" "$@" || return 1
+  run_step build IMAGE="$registry/$image_path" LAYERS="$(output layers)" "${build_extra[@]}"
+}
+
+# ---- annotation (buildx・load・build) ----
 
 if [ "$(step_if buildx)" = "steps.exists.outputs.exists == 'false' && inputs.annotations != ''" ] &&
   [[ "$(step_field buildx uses)" =~ ^docker/setup-buildx-action@[0-9a-f]{40}$ ]] &&
   [ "$(step_field buildx with.driver)" = "docker-container" ] &&
-  [ "$(step_field build env.ANNOTATIONS)" = '${{ inputs.annotations }}' ]; then
+  [ "$(step_field load env.ANNOTATIONS)" = '${{ inputs.annotations }}' ]; then
   pass "buildx: annotation を渡したときだけ、docker-container のビルダーを用意する"
 else
-  fail "buildx: if・uses・with か、build の env が違う: $(step_if buildx) / $(step_field buildx uses) / $(step_field buildx with)"
+  fail "buildx: if・uses・with か、load の env が違う: $(step_if buildx) / $(step_field buildx uses) / $(step_field buildx with)"
 fi
 
 # workflow の setup-buildx-action と同じ docker-container のビルダー。ローカルの registry に push するため、ホストのネットワークを使う
@@ -616,8 +787,8 @@ manifest() {
   curl -fsS -H "Accept: application/vnd.oci.image.index.v1+json" -H "Accept: application/vnd.oci.image.manifest.v1+json" \
     -H "Accept: application/vnd.docker.distribution.manifest.v2+json" "http://$registry/v2/$image_path/manifests/$1"
 }
-if run_step build "${build_env[@]}" BUILDX_BUILDER="$builder" VERSION=v1.0.2 CONTEXT="$work/src/blueprint" FILE= TARGET= \
-  ANNOTATIONS="$good_annotations" > /dev/null 2>&1; then
+build_extra=(BUILDX_BUILDER="$builder")
+if publish_image VERSION=v1.0.2 CONTEXT="$work/src/blueprint" FILE= TARGET= ANNOTATIONS="$good_annotations" > /dev/null 2>&1; then
   annotated=$(output digest)
   body=$(manifest v1.0.2)
   if [ "$(jq -r '.mediaType' <<< "$body")" = "application/vnd.oci.image.manifest.v1+json" ] &&
@@ -630,9 +801,10 @@ if run_step build "${build_env[@]}" BUILDX_BUILDER="$builder" VERSION=v1.0.2 CON
 else
   fail "build: annotation を付けたビルドか push に失敗した"
 fi
+build_extra=()
 docker buildx rm "$builder" > /dev/null 2>&1 || true
 
-if run_step build "${build_env[@]}" VERSION=v1.0.3 CONTEXT="$work/src/blueprint" FILE= TARGET= ANNOTATIONS= > /dev/null 2>&1 &&
+if publish_image VERSION=v1.0.3 CONTEXT="$work/src/blueprint" FILE= TARGET= ANNOTATIONS= > /dev/null 2>&1 &&
   [ "$(manifest v1.0.3 | jq -r '.annotations["com.easysaas.engine.type"] // empty')" = "" ]; then
   pass "build: annotation を渡さなければ、今までどおり annotation を付けない"
 else
@@ -644,25 +816,25 @@ mkdir -p "$work/outside"
 cp "$work/src/app/Dockerfile" "$work/outside/Dockerfile"
 ln -s "$work/outside" "$work/src/escape"
 for bad in "CONTEXT=$work/src/escape" "FILE=$work/src/escape/Dockerfile"; do
-  if run_step build "${build_env[@]}" VERSION=v9.9.9 "$bad" > /dev/null 2>&1; then
-    fail "build: リポジトリの外を指すシンボリックリンク ($bad) でビルドした"
+  if run_step load "${load_env[@]}" VERSION=v9.9.9 "$bad" > /dev/null 2>&1; then
+    fail "load: リポジトリの外を指すシンボリックリンク ($bad) でビルドした"
   else
-    pass "build: リポジトリの外を指すシンボリックリンク (${bad%%=*}) は断る"
+    pass "load: リポジトリの外を指すシンボリックリンク (${bad%%=*}) は断る"
   fi
 done
 rm "$work/src/escape"
 mkdir -p "$work/src/linked"
 ln -s "$work/outside/Dockerfile" "$work/src/linked/Dockerfile"
-if run_step build "${build_env[@]}" VERSION=v9.9.9 CONTEXT="$work/src/linked" FILE= > /dev/null 2>&1; then
-  fail "build: file を省略し、<context>/Dockerfile が外を指すシンボリックリンクなのにビルドした"
+if run_step load "${load_env[@]}" VERSION=v9.9.9 CONTEXT="$work/src/linked" FILE= > /dev/null 2>&1; then
+  fail "load: file を省略し、<context>/Dockerfile が外を指すシンボリックリンクなのにビルドした"
 else
-  pass "build: file を省略しても、<context>/Dockerfile が外を指すシンボリックリンクなら断る"
+  pass "load: file を省略しても、<context>/Dockerfile が外を指すシンボリックリンクなら断る"
 fi
 rm -r "$work/src/linked"
-if run_step build "${build_env[@]}" VERSION=v1.0.1 CONTEXT="$work/src/app" FILE= TARGET=worker > /dev/null 2>&1; then
-  pass "build: file を省略すると <context>/Dockerfile でビルドする"
+if publish_image VERSION=v1.0.1 CONTEXT="$work/src/app" FILE= TARGET=worker > /dev/null 2>&1; then
+  pass "load・build: file を省略すると <context>/Dockerfile でビルドする"
 else
-  fail "build: file を省略すると、<context>/Dockerfile でビルドできない"
+  fail "load・build: file を省略すると、<context>/Dockerfile でビルドできない"
 fi
 
 if run_step exists "${exists_env[@]}" > /dev/null && [ "$(output exists)" = "true" ] && [ "$(output digest)" = "$built" ]; then

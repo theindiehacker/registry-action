@@ -46,7 +46,7 @@ jobs:
         run: go test -race ./...
 
   publish:
-    name: "イメージの publish の reusable workflow (ローカルの registry)"
+    name: "イメージの publish の reusable workflow (ローカルの registry・偽の trivy)"
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -57,9 +57,9 @@ jobs:
         with:
           persist-credentials: false
 
-      # publish.yml の step を抜き出し、ローカルの registry (registry:2)・偽の GitHub (ID トークン)・STS・Artifact Registry の HTTP サーバーと偽の aws コマンドで、
-      # 入力の検査 (google・aws)・STS の交換・置き場の確かめ・ログイン・スキップ・ビルドと push・digest を確かめる。
-      # 本物の STS・IAM ロールの借り方と、本物の Artifact Registry・ECR への push は、ここでは確かめない
+      # publish.yml の step を抜き出し、ローカルの registry (registry:2)・偽の GitHub (ID トークン)・STS・Artifact Registry の HTTP サーバーと偽の aws・trivy コマンドで、
+      # 入力の検査 (google・aws)・STS の交換・置き場の確かめ・ログイン・スキップ・ビルド・検査の引数・push・digest を確かめる。
+      # 本物の STS・IAM ロールの借り方と、本物の Trivy・Artifact Registry・ECR への push は、ここでは確かめない
       - name: "tests/publish_test.sh"
         run: bash tests/publish_test.sh
 
