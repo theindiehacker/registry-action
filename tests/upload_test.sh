@@ -166,6 +166,36 @@ else
   fail "package: path が . のときの中身が違う"
 fi
 
+# 上げる版を、zip の中のファイルに書き込む (version_file)
+mkdir -p "$src/modules/versioned/sub"
+echo 'locals {}' > "$src/modules/versioned/main.tf"
+echo '0.0.0' > "$src/modules/versioned/VERSION"
+echo '0.0.0' > "$src/modules/versioned/sub/VERSION"
+versioned_env=(MODULE_PATH=modules/versioned GITHUB_WORKSPACE="$src" VERSION=1.2.3)
+zip_file() { python3 -c 'import sys, zipfile; sys.stdout.write(zipfile.ZipFile(sys.argv[1]).read(sys.argv[2]).decode())' "$archive" "$1"; }
+
+if (cd "$src" && run_step package "${versioned_env[@]}" VERSION_FILE=VERSION) > /dev/null &&
+  [ "$(zip_file VERSION)" = "1.2.3" ] && [ "$(zip_file sub/VERSION)" = "0.0.0" ] &&
+  [ "$(cat "$src/modules/versioned/VERSION")" = "0.0.0" ]; then
+  pass "package: version_file のファイルだけを上げる版にし、checkout は変えない"
+else
+  fail "package: version_file のファイルが、上げる版にならない"
+fi
+
+if (cd "$src" && run_step package "${versioned_env[@]}" VERSION_FILE=) > /dev/null && [ "$(zip_file VERSION)" = "0.0.0" ]; then
+  pass "package: version_file を省くと、何も書き込まない"
+else
+  fail "package: version_file を省いたのに、書き込んだ"
+fi
+
+for bad in "VERSIONS" "sub" "../network/README.md" "/etc/hostname"; do
+  if (cd "$src" && run_step package "${versioned_env[@]}" VERSION_FILE="$bad") > /dev/null 2>&1; then
+    fail "package: version_file が $bad で zip を作った"
+  else
+    pass "package: version_file が $bad (モジュールの中のファイルでない) なら断る"
+  fi
+done
+
 # 失敗する場合
 mkdir -p "$src/modules/empty/sub" "$work/outside"
 echo 'x' > "$src/modules/empty/sub/main.tf"

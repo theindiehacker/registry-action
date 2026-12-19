@@ -32,6 +32,11 @@ on:
         description: "版 (X.Y.Z。先頭の v は外す)"
         required: true
         type: string
+      version_file:
+        description: "上げる版 (X.Y.Z) を書き込むファイル (path からの相対パス。path の中に、先に置いておく)。省くと何も書き込まない"
+        required: false
+        type: string
+        default: ""
     outputs:
       source:
         description: "module ブロックの source (<host>/<namespace>/<name>/<system>)"
@@ -108,6 +113,8 @@ jobs:
         id: package
         env:
           MODULE_PATH: ${{ inputs.path }}
+          VERSION_FILE: ${{ inputs.version_file }}
+          VERSION: ${{ steps.check.outputs.version }}
         run: |
           # シンボリックリンクで checkout の外を指していないか、たどった先で確かめる
           workspace=$(realpath -e "$GITHUB_WORKSPACE")
@@ -122,10 +129,10 @@ jobs:
           fi
           archive="$RUNNER_TEMP/module.zip"
           rm -f "$archive"
-          python3 - "$dir" "$archive" "$MODULE_PATH" <<'PY'
+          python3 - "$dir" "$archive" "$MODULE_PATH" "$VERSION_FILE" "$VERSION" <<'PY'
           import os, sys, zipfile
 
-          root, archive, label = sys.argv[1], sys.argv[2], sys.argv[3]
+          root, archive, label, version_file, version = sys.argv[1:6]
           # registry が受け付ける大きさ (AWS の Lambda に直接送れる大きさ)
           max_bytes = 4 * 1024 * 1024
           # 取得したもの・キャッシュは入れない
@@ -148,12 +155,22 @@ jobs:
           if not any(os.path.dirname(f) == root and f.endswith(".tf") for f in files):
               fail(f"{label} の直下に .tf がありません (path にはモジュールのディレクトリを書いてください)")
 
+          # 版は実行したときに決まることがあり、コミットできない。zip の中のファイルだけを、上げる版にする (checkout は変えない)。
+          # 書き間違いに気づけるよう、zip に入るファイルの名前と同じときだけ受け付ける
+          names = {os.path.relpath(f, root).replace(os.sep, "/") for f in files}
+          if version_file and version_file not in names:
+              fail(f"version_file のファイルが {label} の中にありません: {version_file}")
+
           # 同じ中身から同じ zip を作るよう、名前の順に並べ、日時と権限をそろえる
           with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as zf:
               for full in sorted(files, key=lambda f: os.path.relpath(f, root).replace(os.sep, "/")):
-                  info = zipfile.ZipInfo(os.path.relpath(full, root).replace(os.sep, "/"), date_time=(1980, 1, 1, 0, 0, 0))
+                  name = os.path.relpath(full, root).replace(os.sep, "/")
+                  info = zipfile.ZipInfo(name, date_time=(1980, 1, 1, 0, 0, 0))
                   info.external_attr = 0o100644 << 16
                   info.compress_type = zipfile.ZIP_DEFLATED
+                  if name == version_file:
+                      zf.writestr(info, f"{version}\n")
+                      continue
                   with open(full, "rb") as f:
                       zf.writestr(info, f.read())
           size = os.path.getsize(archive)
