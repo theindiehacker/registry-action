@@ -134,6 +134,7 @@ module "network" {
 | `system` | (必須) | 英小文字・数字 (`google`・`aws` など) |
 | `path` | `.` | モジュールのディレクトリ (リポジトリの根からの相対パス) |
 | `version` | (必須) | 版 (`1.2.3`)。先頭の `v` は外すので、タグの名前 (`v1.2.3`) も渡せます |
+| `version_file` | (無し) | 上げる版 (`1.2.3`) を書き込むファイル (`path` からの相対パス)。下の「モジュールに版を持たせる」 |
 
 | 出力 | 説明 |
 |---|---|
@@ -146,6 +147,7 @@ module "network" {
 - **zip の中身**: `path` のディレクトリの中身を、zip の直下に入れます (直下に `.tf` が要ります)。`.git`・`.terraform` のディレクトリは入れません。シンボリックリンクがあれば失敗します。zip は 4 MB までです。同じ中身からは、同じ zip を作ります。
 - **README と inputs/outputs**: registry が、zip の `README.md` と直下の `.tf` の `variable`・`output` を読み取ります。
 - **版の固定**: この workflow は、タグか SHA で指定できます (イメージの publish と違い、registry は `job_workflow_ref` を見ません)。
+- **モジュールに版を持たせる**: モジュールが自分の版を使う (同じ版のイメージを動かすなど) ときは、`version_file: VERSION` と書き、モジュールでは `trimspace(file("${path.module}/VERSION"))` で読みます。zip の中のそのファイルだけを上げる版に書き換えるので、リリースのたびに版をコミットする必要はありません。ファイルは先に置いておきます (中身は `0.0.0` など何でもよい)。無いと失敗します。
 - **タグから上げる**: `release` や、タグの `push` から呼ぶときは、`version: ${{ github.ref_name }}` と書けます。1 つのリポジトリに複数のモジュールがあるときは、モジュールごとに job (か matrix) を並べます。
 
 ## 🐳 Docker イメージの publish
