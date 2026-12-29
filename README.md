@@ -195,7 +195,7 @@ jobs:
       file: docker/Dockerfile
       target: ${{ matrix.target }}
       repository: ${{ vars.IMAGE_REGISTRY }}  # <リージョン>-docker.pkg.dev/<プロジェクト>
-      workload_identity_provider: ${{ vars.WIF_PROVIDER_NAME }}
+      workload_identity_provider: ${{ vars.REGISTRY_WIF_PROVIDER_NAME }}
 ```
 
 ### AWS (ECR)
@@ -241,7 +241,7 @@ jobs:
 | `image` | digest で指定したイメージ (`google` は `<repository>/repo-<リポジトリの番号>/<image>@sha256:…`、`aws` は `<repository>/<image>@sha256:…`)。そのまま `docker pull` できます |
 | `pushed` | push したら `true`、同じタグが既にあってスキップしたら `false` |
 
-- **設定の値 (Google Cloud)**: `repository`・`workload_identity_provider` は、registry の bootstrap の出力 `image_publish` (`IMAGE_REGISTRY`・`WIF_PROVIDER_NAME`) です。組織の Actions の変数 (Variables) に入れておくと、どのリポジトリからも `vars` で使えます。
+- **設定の値 (Google Cloud)**: `repository`・`workload_identity_provider` は、registry の bootstrap の出力 `image_publish` (`IMAGE_REGISTRY`・`WIF_PROVIDER_NAME`) です。組織の Actions の変数 (Variables) に、`IMAGE_REGISTRY`・`REGISTRY_WIF_PROVIDER_NAME` の名前で入れておくと、どのリポジトリからも `vars` で使えます。`WIF_PROVIDER_NAME` の名前にしないのは、デプロイ用のプロバイダー (アプリごとに違う) を同じ名前でリポジトリの変数に入れると、そちらが使われ、push できなくなるためです。
 - **タグか main で指定する**: registry が WIF のトークン・IAM ロールを貸すのは、この workflow を `@refs/heads/main` か `@refs/tags/*` で使ったジョブ (ID トークンの `job_workflow_ref`) だけです。SHA で指定すると `job_workflow_ref` が `@<SHA>` になり、認証で断られます。`v` で始まるタグを作れるのは、このリポジトリの管理者だけで、タグは動かせず、消せません ([リリース](#リリース))。
 - **やり直せる**: 同じタグが既にあれば、ビルドせずに、そのイメージの digest を出して成功します。matrix の一部が失敗したときは、同じ版でもう一度実行します。中身を変えるときは、次の版で publish します (タグは付け替えられません)。
 - **検査**: ビルドしたイメージを、push する前に runner の Docker に置いて、Trivy で検査します。条件は deploy.yml と同じです。CRITICAL と HIGH のうち、修正版があるもの (`--ignore-unfixed`) が 1 つでもあれば、push せずに失敗します。push しないので、直してから同じ版でやり直せます。検査から外すときは、deploy.yml と同じ `.trivyignore.yaml` (`ignore_file`) に、理由と期限を付けて書きます (書き方は [Cloud Run へのデプロイ](#-cloud-run-へのデプロイ)の「検査から外す」)。同じタグが既にあってスキップしたときは、検査しません。
@@ -287,7 +287,7 @@ jobs:
       image: api
       version: ${{ github.sha }}
       repository: ${{ vars.IMAGE_REGISTRY }}  # <リージョン>-docker.pkg.dev/<プロジェクト>
-      workload_identity_provider: ${{ vars.WIF_PROVIDER_NAME }}
+      workload_identity_provider: ${{ vars.REGISTRY_WIF_PROVIDER_NAME }}
 
   deploy:
     needs: publish
