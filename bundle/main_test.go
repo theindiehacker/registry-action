@@ -318,6 +318,13 @@ func TestRefuse(t *testing.T) {
 		}
 		f.fails("シンボリックリンク")
 	})
+	t.Run("写さない test の中のシンボリックリンクは断らない", func(t *testing.T) {
+		f := newFixture(t, map[string]string{"app/main.tf": "", "a/main.tf": "", "a/test/x": ""}, nil, call{Key: "a", Source: "../a", Dir: "../a"})
+		if err := os.Symlink("x", filepath.Join(f.config.workspace, "a/test/link")); err != nil {
+			t.Fatal(err)
+		}
+		f.run()
+	})
 }
 
 func TestPackagePath(t *testing.T) {

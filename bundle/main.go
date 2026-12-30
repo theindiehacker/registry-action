@@ -86,15 +86,13 @@ func run(c config, out io.Writer) error {
 	if err := b.load(); err != nil {
 		return err
 	}
+	unused := b.unusedDirs()
 	for _, dst := range sortedKeys(b.packages) {
 		p := b.packages[dst]
-		if err := b.copyTree(p.src, p.dst); err != nil {
+		if err := b.copyTree(p.src, p.dst, unused); err != nil {
 			return err
 		}
 		fmt.Fprintf(out, "写した: %s\n", b.rel(p.dst))
-	}
-	if err := b.removeExamples(); err != nil {
-		return err
 	}
 
 	var problems []error
@@ -241,15 +239,15 @@ func withoutSubdir(source string) string {
 	return source[:start] + base
 }
 
-func (b *bundler) copyTree(src, dst string) error {
+func (b *bundler) copyTree(src, dst string, unused map[string]bool) error {
 	return filepath.WalkDir(src, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
-		if d.IsDir() && (d.Name() == ".git" || d.Name() == ".terraform" || path == filepath.Join(b.config.module, vendorDir)) {
+		target := filepath.Join(dst, mustRel(src, path))
+		if d.IsDir() && (d.Name() == ".git" || d.Name() == ".terraform" || unused[target] || path == filepath.Join(b.config.module, vendorDir)) {
 			return filepath.SkipDir
 		}
-		target := filepath.Join(dst, mustRel(src, path))
 		switch {
 		case d.IsDir():
 			return os.MkdirAll(target, 0o755)
@@ -267,28 +265,26 @@ func (b *bundler) copyTree(src, dst string) error {
 	})
 }
 
-// removeExamples は、写したものの examples と tests を消す。
-// archive_file などで使うデータを消さないよう、パッケージと、呼ばれているモジュールの直下だけを見る
-func (b *bundler) removeExamples() error {
+// unusedDirs は、写さないディレクトリ (examples と tests) を返す。公開のモジュールには、tests を test と書くものが多い。
+// archive_file などで使うデータを落とさないよう、パッケージと、呼ばれているモジュールの直下だけを見る
+func (b *bundler) unusedDirs() map[string]bool {
 	dirs := sortedKeys(b.packages)
 	for dst, m := range b.modules {
 		if m.copied {
 			dirs = append(dirs, dst)
 		}
 	}
+	unused := map[string]bool{}
 	for _, dir := range dirs {
-		for _, name := range []string{"examples", "tests"} {
+		for _, name := range []string{"examples", "tests", "test"} {
 			target := filepath.Join(dir, name)
 			used := func(dst string) bool { return within(target, dst) }
-			if slices.ContainsFunc(sortedKeys(b.modules), used) || slices.ContainsFunc(sortedKeys(b.packages), used) {
-				continue
-			}
-			if err := os.RemoveAll(target); err != nil {
-				return err
+			if !slices.ContainsFunc(sortedKeys(b.modules), used) && !slices.ContainsFunc(sortedKeys(b.packages), used) {
+				unused[target] = true
 			}
 		}
 	}
-	return nil
+	return unused
 }
 
 // checkRemaining は、クライアントが取れない source が残っていないかを確かめる
