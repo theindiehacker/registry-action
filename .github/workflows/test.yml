@@ -40,10 +40,14 @@ jobs:
           fi
 
       - name: "go vet"
-        run: go vet ./...
+        run: |
+          go vet ./...
+          go -C bundle vet ./...
 
       - name: "go test"
-        run: go test -race ./...
+        run: |
+          go test -race ./...
+          go -C bundle test -race ./...
 
   publish:
     name: "イメージの publish の reusable workflow (ローカルの registry・偽の trivy)"
@@ -95,6 +99,66 @@ jobs:
       # upload.yml の step を抜き出し、偽の ID トークンの発行元と registry で、入力の検査・zip の中身・送るリクエスト・応答ごとの失敗を確かめる
       - name: "tests/upload_test.sh"
         run: bash tests/upload_test.sh
+
+  bundle:
+    name: "モジュールをまとめる upload (偽の registry・本物の Terraform)"
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: "Checkout"
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: "Go を入れる"
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5  # v7.1.0
+        with:
+          go-version-file: bundle/go.mod
+          cache: false
+
+      # upload.yml の bundle: true の step を抜き出し、vendor/ の中身・source の書き換え・zip だけでの init と validate・失敗する場合を確かめる
+      - name: "tests/bundle_test.sh"
+        run: bash tests/bundle_test.sh
+
+  bundle-real:
+    name: "本物の registry のモジュールをまとめ、zip だけで init と validate が通る"
+    # fork からの PR では ID トークンを取得できないため動かさない
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write  # モジュールを取る ID トークン
+    steps:
+      - name: "Checkout"
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: "Go を入れる"
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5  # v7.1.0
+        with:
+          go-version-file: bundle/go.mod
+          cache: false
+
+      # tests/bundle-real は、入れ子のモジュール・公開の registry・git・サブディレクトリの指定・AWS のイメージの SSM Parameter を通る
+      - name: "upload.yml の bundle・package・verify の step を動かす"
+        env:
+          HOST: registry.theindiehacker.io
+          MODULE_PATH: tests/bundle-real
+          VERSION_FILE: ""
+          VERSION: 0.0.1
+          ARCHIVE: ${{ runner.temp }}/module.zip
+        run: |
+          go -C bundle build -o "$RUNNER_TEMP/bundle" .
+          TERRAFORM_IMAGE=$(yq -r '.jobs.upload.env.TERRAFORM_IMAGE' .github/workflows/upload.yml)
+          export TERRAFORM_IMAGE
+          for id in bundle package verify; do
+            yq -r ".jobs.upload.steps[] | select(.id == \"$id\") | .run" .github/workflows/upload.yml > "$RUNNER_TEMP/$id.sh"
+            bash --noprofile --norc -eo pipefail "$RUNNER_TEMP/$id.sh"
+          done
 
   uv:
     name: "uv の認証の Action (偽の ID トークンの発行元)"

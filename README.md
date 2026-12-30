@@ -135,6 +135,7 @@ module "network" {
 | `path` | `.` | モジュールのディレクトリ (リポジトリの根からの相対パス) |
 | `version` | (必須) | 版 (`1.2.3`)。先頭の `v` は外すので、タグの名前 (`v1.2.3`) も渡せます |
 | `version_file` | (無し) | 上げる版 (`1.2.3`) を書き込むファイル (`path` からの相対パス)。下の「モジュールに版を持たせる」 |
+| `bundle` | `false` | `true` なら、呼んでいるモジュールを `vendor/` に写してから zip にする。下の「[使うモジュールごと 1 つにまとめる](#使うモジュールごと-1-つにまとめる)」 |
 
 | 出力 | 説明 |
 |---|---|
@@ -149,6 +150,26 @@ module "network" {
 - **版の固定**: この workflow は、タグか SHA で指定できます (イメージの publish と違い、registry は `job_workflow_ref` を見ません)。
 - **モジュールに版を持たせる**: モジュールが自分の版を使う (同じ版のイメージを動かすなど) ときは、`version_file: VERSION` と書き、モジュールでは `trimspace(file("${path.module}/VERSION"))` で読みます。zip の中のそのファイルだけを上げる版に書き換えるので、リリースのたびに版をコミットする必要はありません。ファイルは先に置いておきます (中身は `0.0.0` など何でもよい)。無いと失敗します。
 - **タグから上げる**: `release` や、タグの `push` から呼ぶときは、`version: ${{ github.ref_name }}` と書けます。1 つのリポジトリに複数のモジュールがあるときは、モジュールごとに job (か matrix) を並べます。
+
+### 使うモジュールごと 1 つにまとめる
+
+`bundle: true` と書くと、呼んでいるモジュールを `vendor/` に写し、`source` を相対パスに書き換えてから上げます。受け取った人は、呼んでいるモジュールの registry につながずに `terraform init` できます。
+
+```diff
+ module "database" {
+-  source  = "registry.example.io/modules/postgres/google//modules/database"
+-  version = "3.0.0"
++  source = "./vendor/registry.example.io/modules/postgres/google/3.0.0/modules/database"
+ }
+```
+
+- **写すもの**: `terraform get` で取れるモジュールすべて (入れ子のもの・公開の registry と git のものも) と、`path` の外を指すローカルの `source` (`../modules/…` など)。`path` の中のモジュールは、その場に残します。写したものの `examples` と `tests` は消し、ルートの `examples/` は残します。リポジトリのファイルは変えません。
+- **コンテナのイメージ**: 写したモジュールの `ignore_changes` から、コンテナのイメージの行を外します。受け取った人が版を上げて apply すると、イメージも変わります。`path` の中のモジュールの `ignore_changes` は変えません。
+  - 呼ぶ側で、イメージを必ず渡してください。省いて仮のイメージが既定になるモジュールだと、apply のたびに仮のイメージへ戻ります。
+  - イメージが直書きのもの・`ignore_changes = all`・イメージを含むブロックごとの無視は、失敗します。
+- **上げる前の確かめ**: zip だけを別の場所に展開し、資格情報が無く、registry のホスト名も引けない状態で `terraform init` と `validate` を通します。Terraform は、この workflow が決めた版を使います。
+- **失敗するとき**: ルートの `examples/` のほかに registry の `source` が残っている (呼んでいないディレクトリと `tests/` も見る。公開の registry だけは、呼んでいないディレクトリなら許す)、`vendor/` が既にある、呼んでいるモジュールに `.tf.json` の `module` がある、写すものにシンボリックリンクがある。
+- **`version_file`**: 書き換えるのは `path` の中の 1 つだけです。`path` の外から写したモジュールの版のファイルは、そのまま入ります。
 
 ## 🐳 Docker イメージの publish
 
@@ -455,6 +476,10 @@ go test ./...
 
 # モジュールの upload の reusable workflow (python3・jq・yq・curl が要る。偽の registry で動かす)
 bash tests/upload_test.sh
+
+# モジュールをまとめる bundle (go・docker・python3・jq・yq・curl が要る。偽の registry と本物の Terraform で動かす)
+go -C bundle test ./...
+bash tests/bundle_test.sh
 
 # uv の認証の Action (python3・jq・yq・curl が要る。偽の ID トークンの発行元で動かす)
 bash tests/uv_test.sh

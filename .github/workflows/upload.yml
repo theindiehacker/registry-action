@@ -3,7 +3,7 @@ name: "🧩 モジュールの upload"
 # プロバイダーのリポジトリが呼ぶ reusable workflow。指定したディレクトリだけを zip にして、registry の API に上げる。
 # - 認証は GitHub Actions の ID トークン (audience は https://<host>/v2)。上げられるか (組織・イベント・保護した ref) は registry が決める
 # - 同じ版が既にあれば、registry が 409 を返し、失敗として止まる (中身が同じでも上書きしない)
-# - 処理の中身は tests/upload_test.sh が、step を抜き出して偽の registry で確かめる
+# - 処理の中身は tests/upload_test.sh と tests/bundle_test.sh が、step を抜き出して偽の registry で確かめる
 on:
   workflow_call:
     inputs:
@@ -37,6 +37,11 @@ on:
         required: false
         type: string
         default: ""
+      bundle:
+        description: "呼んでいるモジュールを vendor/ に写し、source を相対パスに書き換えてから zip にする"
+        required: false
+        type: boolean
+        default: false
     outputs:
       source:
         description: "module ブロックの source (<host>/<namespace>/<name>/<system>)"
@@ -51,13 +56,15 @@ jobs:
   upload:
     name: "${{ inputs.namespace }}/${{ inputs.name }}/${{ inputs.system }} ${{ inputs.version }} を上げる"
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: ${{ inputs.bundle && 20 || 10 }}
     permissions:
       contents: read  # 呼び出し元のリポジトリの checkout
       id-token: write  # registry に送る ID トークン
     outputs:
       source: ${{ steps.check.outputs.source }}
       version: ${{ steps.check.outputs.version }}
+    env:
+      TERRAFORM_IMAGE: hashicorp/terraform@sha256:6e9c1e647c31a960dc9b59e13272f9111d90010c10b717f77ffb324767660475  # 1.17.2
     steps:
       - name: "入力を確かめる"
         id: check
@@ -104,10 +111,70 @@ jobs:
             echo "source=$host/$NAMESPACE/$NAME/$SYSTEM"
           } >> "$GITHUB_OUTPUT"
 
+      # この workflow と同じコミットのコードを使う。actionlint は job.workflow_* をまだ知らないため、fromJSON を通す
+      - name: "bundle のコードを checkout"
+        if: inputs.bundle
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          repository: ${{ fromJSON(toJSON(job)).workflow_repository }}
+          ref: ${{ fromJSON(toJSON(job)).workflow_sha }}
+          path: .registry-action
+          persist-credentials: false
+
+      - name: "Go を入れる"
+        if: inputs.bundle
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5  # v7.1.0
+        with:
+          go-version-file: .registry-action/bundle/go.mod
+          cache: false
+
+      # 呼び出し元の checkout に混ざらないよう、ビルドしたら消す
+      - name: "bundle をビルドする"
+        if: inputs.bundle
+        env:
+          CGO_ENABLED: "0"
+          GOFLAGS: ""
+          GOWORK: "off"
+          GOTOOLCHAIN: "local"
+        run: |
+          (cd .registry-action/bundle && go build -trimpath -o "$RUNNER_TEMP/bundle" .)
+          rm -rf .registry-action
+
       - name: "Checkout"
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false
+
+      - name: "呼んでいるモジュールを vendor/ に写す"
+        id: bundle
+        if: inputs.bundle
+        env:
+          HOST: ${{ steps.check.outputs.host }}
+          MODULE_PATH: ${{ inputs.path }}
+        run: |
+          if [ -z "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ] || [ -z "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}" ]; then
+            echo "::error::ID トークンを取得できません。呼び出す job に permissions: id-token: write を付けてください (fork からの PR では取得できません)"
+            exit 1
+          fi
+          workspace=$(realpath -e "$GITHUB_WORKSPACE")
+          dir=$(realpath -e "$MODULE_PATH") || { echo "::error::$MODULE_PATH がありません"; exit 1; }
+          data=$(mktemp -d "$RUNNER_TEMP/bundle-data.XXXXXX")
+          # トークンはコマンドラインに載せない
+          if ! token=$(printf 'Authorization: bearer %s\n' "$ACTIONS_ID_TOKEN_REQUEST_TOKEN" |
+            curl -sS --fail --max-time 30 --retry 3 --retry-delay 2 -G -H @- --data-urlencode "audience=https://$HOST/v2" "$ACTIONS_ID_TOKEN_REQUEST_URL" |
+            jq -er .value); then
+            echo "::error::GitHub から ID トークンを取れませんでした。時間をおいて再実行してください"
+            exit 1
+          fi
+          echo "::add-mask::$token"
+          name=${HOST//-/__}
+          name="TF_TOKEN_${name//./_}"
+          export "$name=$token"
+          docker run --rm --user "$(id -u):$(id -g)" --cap-drop ALL --security-opt no-new-privileges --read-only --tmpfs /tmp \
+            -v "$workspace:$workspace:ro" -v "$data:$data" -w "$dir" \
+            -e "$name" -e HOME=/tmp -e CHECKPOINT_DISABLE=1 -e TF_DATA_DIR="$data" \
+            "$TERRAFORM_IMAGE" get -no-color -test-directory=.none
+          "$RUNNER_TEMP/bundle" -workspace "$workspace" -module "$dir" -data "$data" -host "$HOST"
 
       - name: "モジュールのディレクトリを zip にする"
         id: package
@@ -183,6 +250,28 @@ jobs:
             echo "size=$(stat -c %s "$archive")"
             echo "sha256=$(sha256sum "$archive" | cut -d' ' -f1)"
           } >> "$GITHUB_OUTPUT"
+
+      # validate は provider のバイナリを動かす。ID トークンを取られないよう、展開した zip だけを渡したコンテナの中で、ネットワークなしで動かす
+      - name: "zip だけで terraform init と validate が通るか確かめる"
+        id: verify
+        if: inputs.bundle
+        env:
+          HOST: ${{ steps.check.outputs.host }}
+          ARCHIVE: ${{ steps.package.outputs.archive }}
+        run: |
+          dir=$(mktemp -d "$RUNNER_TEMP/bundle-verify.XXXXXX")
+          python3 -I -m zipfile -e "$ARCHIVE" "$dir"
+          run=(docker run --rm --user "$(id -u):$(id -g)" --cap-drop ALL --security-opt no-new-privileges --read-only --tmpfs /tmp
+            -v "$dir:$dir" -w "$dir" -e HOME=/tmp -e CHECKPOINT_DISABLE=1)
+          # registry につながないことも確かめるため、registry のホスト名を引けなくする
+          if ! "${run[@]}" --add-host "$HOST:127.0.0.1" "$TERRAFORM_IMAGE" init -no-color -input=false -backend=false -test-directory=.none; then
+            echo "::error::まとめた zip だけでは、terraform init が通りません"
+            exit 1
+          fi
+          if ! "${run[@]}" --network none "$TERRAFORM_IMAGE" validate -no-color -no-tests; then
+            echo "::error::まとめた zip だけでは、terraform validate が通りません"
+            exit 1
+          fi
 
       - name: "registry に上げる"
         id: upload
