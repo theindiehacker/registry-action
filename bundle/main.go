@@ -11,6 +11,7 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -220,9 +221,9 @@ func packagePath(source, version string) string {
 	if version != "" {
 		return filepath.Join(filepath.FromSlash(source), version)
 	}
-	name := strings.Trim(unsafeName.ReplaceAllString(source, "-"), "-.")
-	sum := sha256.Sum256([]byte(source))
-	return filepath.Join("remote", fmt.Sprintf("%s-%x", name[max(0, len(name)-60):], sum[:4]))
+	base, _, _ := strings.Cut(source, "?")
+	name := strings.TrimSuffix(unsafeName.ReplaceAllString(path.Base(base), "-"), ".git")
+	return filepath.Join("remote", fmt.Sprintf("%s-%x", name, sha256.Sum256([]byte(source)))[:len(name)+1+8])
 }
 
 // withoutSubdir は、source から、サブディレクトリの指定 (//modules/database) を外す。?ref= は残す

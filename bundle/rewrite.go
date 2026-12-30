@@ -213,16 +213,15 @@ func isImage(resource *hclsyntax.Body, item hclsyntax.Expression) (bool, error) 
 			return false, nil
 		}
 	}
-	for _, value := range values {
-		if len(value.Variables()) == 0 {
-			return false, errors.New("イメージが直書きです。外すと、apply のたびにこのイメージへ戻ります。イメージを入力の変数で受け取ってください")
-		}
+	variable := func(value hclsyntax.Expression) bool { return len(value.Variables()) > 0 }
+	if len(values) > 0 && !slices.ContainsFunc(values, variable) {
+		return false, errors.New("イメージが直書きです。外すと、apply のたびにこのイメージへ戻ります。イメージを入力の変数で受け取ってください")
 	}
 	return true, nil
 }
 
 // resolve は、項目の指す属性の値か、ブロックの中身を返す。
-// dynamic があると何番目かが決まらないため、あるときは同じ名前のブロックをすべて返す
+// dynamic より後ろは何番目かが決まらないため、同じ名前のブロックをすべて返す
 func resolve(bodies []*hclsyntax.Body, traversal hcl.Traversal) ([]hclsyntax.Expression, []*hclsyntax.Body) {
 	for i, step := range traversal {
 		var name string
@@ -240,14 +239,11 @@ func resolve(bodies []*hclsyntax.Body, traversal hcl.Traversal) ([]hclsyntax.Exp
 			if attr := body.Attributes[name]; attr != nil {
 				values = append(values, attr.Expr)
 			}
-			found, dynamic := nested(body, name)
-			if i+1 < len(traversal) && !dynamic {
+			found, fixed := nested(body, name)
+			if i+1 < len(traversal) {
 				if index, ok := traversal[i+1].(hcl.TraverseIndex); ok && index.Key.Type() == cty.Number {
-					n, _ := index.Key.AsBigFloat().Int64()
-					if n >= 0 && int(n) < len(found) {
+					if n, _ := index.Key.AsBigFloat().Int64(); n >= 0 && int(n) < fixed {
 						found = found[n : n+1]
-					} else {
-						found = nil
 					}
 				}
 			}
@@ -261,10 +257,15 @@ func resolve(bodies []*hclsyntax.Body, traversal hcl.Traversal) ([]hclsyntax.Exp
 	return nil, bodies
 }
 
-func nested(body *hclsyntax.Body, name string) (found []*hclsyntax.Body, dynamic bool) {
+// nested は、同じ名前のブロックを順に返す。fixed は、何番目かが決まるもの (dynamic より前) の数
+func nested(body *hclsyntax.Body, name string) (found []*hclsyntax.Body, fixed int) {
+	dynamic := false
 	for _, block := range body.Blocks {
 		if block.Type == name {
 			found = append(found, block.Body)
+			if !dynamic {
+				fixed++
+			}
 		}
 		if block.Type != "dynamic" || len(block.Labels) != 1 || block.Labels[0] != name {
 			continue
@@ -276,7 +277,7 @@ func nested(body *hclsyntax.Body, name string) (found []*hclsyntax.Body, dynamic
 			}
 		}
 	}
-	return found, dynamic
+	return found, fixed
 }
 
 func hasImage(body *hclsyntax.Body) bool {
