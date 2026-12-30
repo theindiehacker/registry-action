@@ -1,6 +1,6 @@
 module "network" {
   source  = "registry.theindiehacker.io/networks/standalone/google"
-  version = "22.1.0"
+  version = "18.2.0"
 
   project_id   = var.project_id
   network_name = "main"
