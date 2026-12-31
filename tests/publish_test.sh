@@ -646,8 +646,9 @@ fi
 fake_exists_env=("${auth_env[@]}" REGISTRY_URL="$fake" VERSION=v1.0.0 AUTHORIZATION="Bearer dummy" CLOUD=google STORE_RETRY_DELAY=0)
 heads() { jq -c 'select(.method == "HEAD")' "$work/http.log" | wc -l | tr -d ' '; }
 : > "$work/http.log"
-if run_step exists "${fake_exists_env[@]}" IMAGE_PATH=later-new/sample > /dev/null 2>&1 && [ "$(output exists)" = "false" ] && [ "$(heads)" = "3" ]; then
-  pass "exists: 403 が 2 回続いても待ち、タグが無ければ exists=false"
+if run_step exists "${fake_exists_env[@]}" IMAGE_PATH=later-new/sample > /dev/null 2>&1 && [ "$(output exists)" = "false" ] &&
+  [ "$(jq -r 'select(.method == "HEAD") | .auth' "$work/http.log" | tr '\n' ',')" = "Bearer dummy,Bearer $access_token,Bearer $access_token," ]; then
+  pass "exists: 403 が 2 回続いても、取り直したトークンで確かめ直し、タグが無ければ exists=false"
 else
   fail "exists: 403 のあとに 404 になっても、exists=false にならない: $(cat "$work/output")"
 fi
