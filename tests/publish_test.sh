@@ -839,6 +839,7 @@ fi
 docker_config() { printf '{"auths":{"%s":{"auth":"%s"}}}' "$registry" "$(printf 'oauth2accesstoken:expired' | base64)" > "$work/docker-config/config.json"; }
 relogin_env=("${auth_env[@]}" HOST="$registry" DOCKER_CONFIG="$work/docker-config" IMAGE="$registry/$image_path" LAYERS="$layers")
 mkdir -p "$work/docker-config"
+run_step load "${load_env[@]}" VERSION=v1.0.5 > /dev/null 2>&1 || true
 docker_config
 if run_step build "${relogin_env[@]}" CLOUD=google > "$work/relogin.log" 2>&1 && [ "$(docker_auth)" = "oauth2accesstoken:$access_token" ]; then
   pass "build (google): push の前に、トークンを取り直してログインする"
