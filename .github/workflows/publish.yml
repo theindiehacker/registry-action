@@ -5,7 +5,8 @@ name: "🐳 イメージの publish"
 #   AWS は push の IAM ロールを借りる。
 #   どちらも、この workflow (main かタグの版) を通したジョブ (job_workflow_ref) にだけ貸す。
 #   そのため、呼び出し元は、この workflow を SHA ではなくタグか main で指定する (SHA だと job_workflow_ref が @<SHA> になり、借りられない)
-# - Google Cloud の置き場は、registry の管理画面の「イメージ」で作る。無ければ、ビルドする前に、作り方を案内して失敗する
+# - Google Cloud の置き場は、Control か、registry の管理画面の「イメージ」で作る。作ったばかりだと、権限が行き渡るまで読めないため、最長 10 分待つ。
+#   それでも読めなければ、ビルドする前に、直し方を案内して失敗する
 # - 同じタグが既にあれば、ビルドせずに、そのイメージの digest を出す (途中で失敗したときに、同じ版でやり直せる)。このときは検査しない
 # - 検査は deploy.yml と同じ条件。CRITICAL・HIGH (修正版のあるもの) を見つけたら、push せずに失敗する
 # - 処理の中身は tests/publish_test.sh が、step を抜き出してローカルの registry と偽の trivy で確かめる
@@ -81,7 +82,7 @@ jobs:
   publish:
     name: "${{ inputs.image }}:${{ inputs.version }} を publish"
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 50  # 置き場の権限を待つ時間 (最長 10 分が 2 回) と、ビルドの時間
     # run の step を、テストと同じ bash -eo pipefail で動かす
     defaults:
       run:
@@ -281,17 +282,28 @@ jobs:
           LOCATION: ${{ steps.check.outputs.location }}
           STORE: ${{ steps.check.outputs.store }}
         run: |
-          # 置き場は、registry の管理画面で作る。無いまま push しても断られるため、ビルドする前に確かめる
-          status=$(curl -sS -o /dev/null --max-time 30 -w '%{http_code}' \
-            -H @<(printf 'Authorization: Bearer %s\n' "$TOKEN") \
-            "$AR_API/v1/projects/$PROJECT/locations/$LOCATION/repositories/$STORE") || {
-            echo "::error::Artifact Registry ($AR_API) に繋がりません"
-            exit 1
-          }
+          # 無いまま push しても断られるため、ビルドする前に確かめる。
+          # 作ったばかりの置き場は、権限が行き渡るまで (ふつう 2 分、長いと 7 分以上) 404 か 403 になるため、15 秒おきに最長 10 分、確かめ直す
+          for attempt in $(seq 0 40); do
+            status=$(curl -sS -o /dev/null --max-time 30 -w '%{http_code}' \
+              -H @<(printf 'Authorization: Bearer %s\n' "$TOKEN") \
+              "$AR_API/v1/projects/$PROJECT/locations/$LOCATION/repositories/$STORE") || {
+              echo "::error::Artifact Registry ($AR_API) に繋がりません"
+              exit 1
+            }
+            if [ "$status" != "404" ] && [ "$status" != "403" ]; then break; fi
+            # 権限が付かない呼び方では、待っても読めない
+            if [ "$GITHUB_REF_PROTECTED" != "true" ] || ! [[ "$GITHUB_EVENT_NAME" =~ ^(push|workflow_dispatch|release)$ ]]; then
+              echo "::error::置き場 $STORE ($PROJECT) を読めません (HTTP $status)。push できるのは、保護した main か保護したタグから、push・workflow_dispatch・release で呼んだときだけです (いまは $GITHUB_EVENT_NAME)"
+              exit 1
+            fi
+            if [ "$attempt" = 0 ]; then echo "置き場 $STORE ($PROJECT) をまだ読めません (HTTP $status)。権限が行き渡るのを、最長 10 分待ちます"; fi
+            if [ "$attempt" -lt 40 ]; then sleep "${STORE_RETRY_DELAY:-15}"; fi
+          done
           case "$status" in
             200) ;;
             404 | 403)
-              echo "::error::置き場 $STORE ($PROJECT) を読めません。registry の管理画面の「イメージ」で、$GITHUB_REPOSITORY の置き場を作ってください (作ってあれば、このリポジトリの保護した main か保護したタグから、push・workflow_dispatch・release で、この workflow をタグか main で (SHA ではなく) 呼んでいるかを確かめてください)"
+              echo "::error::置き場 $STORE ($PROJECT) を、10 分待っても読めません (HTTP $status)。数分おいて、やり直してください。それでも同じなら、管理者に、registry の管理画面の「イメージ」で $GITHUB_REPOSITORY の置き場があるかを見てもらってください (あれば、この workflow を、SHA ではなくタグか main で呼んでいるかを確かめてください)"
               exit 1
               ;;
             *)
@@ -352,17 +364,23 @@ jobs:
           CLOUD: ${{ inputs.cloud }}
         run: |
           headers=$(mktemp)
-          # マニフェストの一覧 (index) も受け付け、push したときと同じ digest を返させる
-          status=$(curl -sS -o /dev/null -D "$headers" -w '%{http_code}' --head \
-            -H "Authorization: $AUTHORIZATION" \
-            -H "Accept: application/vnd.oci.image.index.v1+json" \
-            -H "Accept: application/vnd.docker.distribution.manifest.list.v2+json" \
-            -H "Accept: application/vnd.oci.image.manifest.v1+json" \
-            -H "Accept: application/vnd.docker.distribution.manifest.v2+json" \
-            "$REGISTRY_URL/v2/$IMAGE_PATH/manifests/$VERSION") || {
-            echo "::error::registry ($REGISTRY_URL) に繋がりません"
-            exit 1
-          }
+          # 置き場を読めたあとも、権限が行き渡るまで 403 が返ることがあるため、store と同じだけ確かめ直す
+          for attempt in $(seq 0 40); do
+            # マニフェストの一覧 (index) も受け付け、push したときと同じ digest を返させる
+            status=$(curl -sS -o /dev/null -D "$headers" -w '%{http_code}' --head \
+              -H "Authorization: $AUTHORIZATION" \
+              -H "Accept: application/vnd.oci.image.index.v1+json" \
+              -H "Accept: application/vnd.docker.distribution.manifest.list.v2+json" \
+              -H "Accept: application/vnd.oci.image.manifest.v1+json" \
+              -H "Accept: application/vnd.docker.distribution.manifest.v2+json" \
+              "$REGISTRY_URL/v2/$IMAGE_PATH/manifests/$VERSION") || {
+              echo "::error::registry ($REGISTRY_URL) に繋がりません"
+              exit 1
+            }
+            if [ "$CLOUD" != "google" ] || [ "$status" != "403" ]; then break; fi
+            if [ "$attempt" = 0 ]; then echo "$IMAGE_PATH をまだ読めません (HTTP $status)。権限が行き渡るのを、最長 10 分待ちます"; fi
+            if [ "$attempt" -lt 40 ]; then sleep "${STORE_RETRY_DELAY:-15}"; fi
+          done
           case "$status" in
             200)
               digest=$(grep -i '^docker-content-digest:' "$headers" | head -1 | cut -d: -f2- | tr -d ' \r')

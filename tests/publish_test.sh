@@ -288,6 +288,7 @@ cat > "$work/fake_google.py" <<'PY'
 import http.server, json, sys, urllib.parse
 LOG = sys.argv[2]
 FLAKY = [0]
+SEEN = {}
 class H(http.server.BaseHTTPRequestHandler):
     def send(self, code, body):
         data = json.dumps(body).encode()
@@ -299,6 +300,18 @@ class H(http.server.BaseHTTPRequestHandler):
     def log(self, **kw):
         with open(LOG, "a") as f:
             f.write(json.dumps(dict(method=self.command, path=self.path, auth=self.headers.get("Authorization"), **kw)) + "\n")
+    # 同じパスの 1・2 回目は code、3 回目からは then を返す
+    def later(self, code, then):
+        SEEN[self.path] = SEEN.get(self.path, 0) + 1
+        return code if SEEN[self.path] < 3 else then
+    def do_HEAD(self):
+        self.log()
+        name = self.path.split("/")[2]
+        code = 403 if name == "denied" else self.later(403, {"later-new": 404, "later-exists": 200}[name])
+        self.send_response(code)
+        if code == 200:
+            self.send_header("Docker-Content-Digest", "sha256:" + "a" * 64)
+        self.end_headers()
     def do_GET(self):
         self.log()
         if self.path.startswith("/id-token"):
@@ -311,6 +324,8 @@ class H(http.server.BaseHTTPRequestHandler):
         if self.path.startswith("/v1/projects/my-project/locations/asia-northeast1/repositories/"):
             name = self.path.rsplit("/", 1)[1]
             code = {"repo-424242": 200, "repo-404": 404, "repo-403": 403, "repo-500": 500}.get(name, 404)
+            if name.startswith("repo-later-"):
+                code = self.later(int(name[-3:]), 200)
             if self.headers.get("Authorization") != "Bearer ya29.federated-token":
                 code = 401
             return self.send(code, {"name": name})
@@ -439,7 +454,10 @@ else
   fail "auth (google): STS が断ったときの出力が違う: $(cat "$work/sts-fail.log")"
 fi
 
-store_env=(TOKEN="$access_token" AR_API="$fake" PROJECT=my-project LOCATION=asia-northeast1 GITHUB_REPOSITORY=theindiehacker/example)
+store_env=(TOKEN="$access_token" AR_API="$fake" PROJECT=my-project LOCATION=asia-northeast1 GITHUB_REPOSITORY=theindiehacker/example
+  GITHUB_REF_PROTECTED=true GITHUB_EVENT_NAME=push STORE_RETRY_DELAY=0)
+# 置き場 $1 を読んだ回数
+store_reads() { jq -c --arg store "$1" 'select(.path | endswith("/repositories/" + $store))' "$work/http.log" | wc -l | tr -d ' '; }
 if run_step store "${store_env[@]}" STORE=repo-424242 > /dev/null 2>&1; then
   pass "store: 置き場があれば (200) 続ける"
 else
@@ -450,14 +468,45 @@ if jq -e 'select(.path == "/v1/projects/my-project/locations/asia-northeast1/rep
 else
   fail "store: 要求が違う: $(tail -3 "$work/http.log")"
 fi
+# 作ったばかりの置き場は、権限が行き渡るまで読めない (404・403)
 for code in 404 403; do
+  if run_step store "${store_env[@]}" STORE=repo-later-$code > "$work/store.log" 2>&1 && [ "$(store_reads repo-later-$code)" = "3" ]; then
+    pass "store: $code が 2 回続いても、読めるまで待って続ける"
+  else
+    fail "store: $code のあとに読めるようになっても、続けない: $(cat "$work/store.log")"
+  fi
+  : > "$work/http.log"
   if run_step store "${store_env[@]}" STORE=repo-$code > "$work/store.log" 2>&1; then
     fail "store: 置き場が $code なのに成功した"
-  elif grep -q "管理画面の「イメージ」" "$work/store.log" && grep -q "theindiehacker/example" "$work/store.log" &&
-    grep -q "保護したタグ" "$work/store.log"; then
-    pass "store: $code なら、管理画面で置き場を作るよう案内して失敗する"
+  elif grep -q "HTTP $code" "$work/store.log" && grep -q "数分おいて" "$work/store.log" && grep -q "管理者" "$work/store.log" &&
+    grep -q "theindiehacker/example" "$work/store.log" && [ "$(store_reads repo-$code)" = "41" ]; then
+    pass "store: $code が続けば、10 分 (15 秒おきに 40 回) 待って、番号と、やり直し方を案内して失敗する"
   else
-    fail "store: $code のときの案内が違う: $(cat "$work/store.log")"
+    fail "store: $code が続いたときの動きが違う ($(store_reads repo-$code) 回): $(cat "$work/store.log")"
+  fi
+done
+if [[ "$(step_script store)" == *'${STORE_RETRY_DELAY:-15}'* ]] && [[ "$(step_script exists)" == *'${STORE_RETRY_DELAY:-15}'* ]] &&
+  [ "$(yq -r '.jobs.publish["timeout-minutes"]' "$workflow")" -ge 50 ]; then
+  pass "store・exists: 15 秒おきに確かめ、2 つとも最長まで待っても、ビルドの時間 (30 分) が残る"
+else
+  fail "store・exists: 待つ間隔か、ジョブの timeout-minutes が違う"
+fi
+# 待っても権限が付かない呼び方では、待たない
+for bad in GITHUB_REF_PROTECTED=false GITHUB_EVENT_NAME=pull_request GITHUB_EVENT_NAME=schedule; do
+  : > "$work/http.log"
+  if run_step store "${store_env[@]}" STORE=repo-403 "$bad" > "$work/store.log" 2>&1; then
+    fail "store: $bad で 403 なのに成功した"
+  elif grep -q "保護した main か保護したタグ" "$work/store.log" && ! grep -q "数分おいて" "$work/store.log" && [ "$(store_reads repo-403)" = "1" ]; then
+    pass "store: $bad なら、待たずに、呼び方を案内して失敗する"
+  else
+    fail "store: $bad のときの動きが違う ($(store_reads repo-403) 回): $(cat "$work/store.log")"
+  fi
+done
+for event in workflow_dispatch release; do
+  if run_step store "${store_env[@]}" STORE=repo-later-$event-403 GITHUB_EVENT_NAME=$event > /dev/null 2>&1; then
+    pass "store: $event でも待つ"
+  else
+    fail "store: $event で待たない"
   fi
 done
 if run_step store "${store_env[@]}" STORE=repo-500 > "$work/store.log" 2>&1; then
@@ -583,6 +632,33 @@ if run_step exists "${exists_env[@]}" > /dev/null && [ "$(output exists)" = "fal
 else
   fail "exists: タグが無いのに exists=false にならない: $(cat "$work/output")"
 fi
+
+# 置き場の権限が行き渡る途中では、store が通ったあとも 403 が返ることがある
+fake_exists_env=(REGISTRY_URL="$fake" VERSION=v1.0.0 AUTHORIZATION="Bearer dummy" CLOUD=google STORE_RETRY_DELAY=0)
+heads() { jq -c 'select(.method == "HEAD")' "$work/http.log" | wc -l | tr -d ' '; }
+: > "$work/http.log"
+if run_step exists "${fake_exists_env[@]}" IMAGE_PATH=later-new/sample > /dev/null 2>&1 && [ "$(output exists)" = "false" ] && [ "$(heads)" = "3" ]; then
+  pass "exists: 403 が 2 回続いても待ち、タグが無ければ exists=false"
+else
+  fail "exists: 403 のあとに 404 になっても、exists=false にならない: $(cat "$work/output")"
+fi
+if run_step exists "${fake_exists_env[@]}" IMAGE_PATH=later-exists/sample > /dev/null 2>&1 && [ "$(output exists)" = "true" ] &&
+  [ "$(output digest)" = "sha256:$(printf 'a%.0s' $(seq 1 64))" ]; then
+  pass "exists: 403 のあとにタグが見つかれば、その digest を出す"
+else
+  fail "exists: 403 のあとにタグが見つかっても、digest を出さない: $(cat "$work/output")"
+fi
+for case in "google 41" "aws 1"; do
+  read -r cloud reads <<< "$case"
+  : > "$work/http.log"
+  if run_step exists "${fake_exists_env[@]}" IMAGE_PATH=denied/sample CLOUD="$cloud" > "$work/exists.log" 2>&1; then
+    fail "exists ($cloud): 403 が続いたのに成功した"
+  elif grep -q "HTTP 403" "$work/exists.log" && [ "$(heads)" = "$reads" ]; then
+    pass "exists ($cloud): 403 が続けば、$reads 回確かめて失敗する"
+  else
+    fail "exists ($cloud): 403 が続いたときの動きが違う ($(heads) 回): $(cat "$work/exists.log")"
+  fi
+done
 
 # scan が失敗したら、後ろの build (push) は動かない
 for id in checkout ignore trivy load scan build; do
