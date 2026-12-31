@@ -83,6 +83,10 @@ jobs:
     name: "${{ inputs.image }}:${{ inputs.version }} を publish"
     runs-on: ubuntu-latest
     timeout-minutes: 50  # 置き場の権限を待つ時間 (最長 10 分が 2 回) と、ビルドの時間
+    # google_token (auth の step で作る) が、どの step からも読む
+    env:
+      WORKLOAD_IDENTITY_PROVIDER: ${{ inputs.workload_identity_provider }}
+      STS_URL: https://sts.googleapis.com/v1/token
     # run の step を、テストと同じ bash -eo pipefail で動かす
     defaults:
       run:
@@ -211,66 +215,72 @@ jobs:
       - name: "Google Cloud に認証する (WIF)"
         id: auth
         if: inputs.cloud == 'google'
-        env:
-          WORKLOAD_IDENTITY_PROVIDER: ${{ inputs.workload_identity_provider }}
-          STS_URL: https://sts.googleapis.com/v1/token
         run: |
-          if [ -z "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ] || [ -z "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}" ]; then
-            echo "::error::ID トークンを取得できません。呼び出す job に permissions: id-token: write を付けてください (fork からの PR では取得できません)"
-            exit 1
-          fi
-          echo "::add-mask::$ACTIONS_ID_TOKEN_REQUEST_TOKEN"
-          # トークンは、コマンドラインにもファイルにも置かない (ヘッダーはプロセス置換で渡す)
-          if ! response=$(curl -sS --fail --max-time 30 --retry 3 --retry-delay 2 -G \
-            -H @<(printf 'Authorization: bearer %s\n' "$ACTIONS_ID_TOKEN_REQUEST_TOKEN") \
-            --data-urlencode "audience=https://iam.googleapis.com/$WORKLOAD_IDENTITY_PROVIDER" "$ACTIONS_ID_TOKEN_REQUEST_URL"); then
-            echo "::error::GitHub から ID トークンを取れませんでした。時間をおいて再実行してください"
-            exit 1
-          fi
-          id_token=$(jq -r '.value // empty' <<< "$response" 2> /dev/null || true)
-          if ! [[ "$id_token" =~ ^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$ ]]; then
-            echo "::error::ID トークンの形ではない値が返りました"
-            exit 1
-          fi
-          echo "::add-mask::$id_token"
-          # STS で、ID トークンを federated token (アクセストークン) に替える。繋がらない・429・5xx のときは 3 回まで試す (応答の本文は出さない)
-          payload=$(SUBJECT_TOKEN="$id_token" AUDIENCE="//iam.googleapis.com/$WORKLOAD_IDENTITY_PROVIDER" jq -n '{
-            grantType: "urn:ietf:params:oauth:grant-type:token-exchange",
-            requestedTokenType: "urn:ietf:params:oauth:token-type:access_token",
-            subjectTokenType: "urn:ietf:params:oauth:token-type:jwt",
-            scope: "https://www.googleapis.com/auth/cloud-platform",
-            audience: env.AUDIENCE,
-            subjectToken: env.SUBJECT_TOKEN
-          }')
-          connected=0
-          for attempt in 1 2 3; do
-            connected=0
-            # 本文はプロセス置換で渡す (コマンドラインにもファイルにも置かず、やり直しのたびに作り直す)
-            if response=$(curl -sS --max-time 30 -X POST -H "Content-Type: application/json" --data-binary @<(printf '%s' "$payload") -w $'\n%{http_code}' "$STS_URL"); then
-              connected=1
-              case "${response##*$'\n'}" in
-                429 | 5??) ;;
-                *) break ;;
-              esac
+          # トークンは 5 分で切れる (ID トークンの期限と同じ)。後の step も取り直せるように、TOKEN に入れる関数を残す (ファイルにトークンは書かない)
+          cat > "$RUNNER_TEMP/google-token.sh" <<'SCRIPT'
+          google_token() {
+            local attempt body connected detail id_token payload response status token
+            if [ -z "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ] || [ -z "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}" ]; then
+              echo "::error::ID トークンを取得できません。呼び出す job に permissions: id-token: write を付けてください (fork からの PR では取得できません)"
+              exit 1
             fi
-            if [ "$attempt" -lt 3 ]; then sleep "${STS_RETRY_DELAY:-2}"; fi
-          done
-          if [ "$connected" != "1" ]; then
-            echo "::error::STS ($STS_URL) に繋がりません"
-            exit 1
-          fi
-          status=${response##*$'\n'}
-          body=${response%$'\n'*}
-          token=""
-          if [ "$status" = "200" ]; then token=$(jq -r '.access_token // empty' <<< "$body" 2> /dev/null || true); fi
-          if [ -z "$token" ]; then
-            # トークンは出さず、STS の error だけを出す
-            detail=$(jq -r '[.error, .error_description] | map(select(type == "string")) | join(": ")' <<< "$body" 2> /dev/null || true)
-            echo "::error::STS でアクセストークンに替えられませんでした (HTTP $status): ${detail:-応答を読めません}"
-            exit 1
-          fi
-          echo "::add-mask::$token"
-          echo "access_token=$token" >> "$GITHUB_OUTPUT"
+            echo "::add-mask::$ACTIONS_ID_TOKEN_REQUEST_TOKEN"
+            # トークンは、コマンドラインにもファイルにも置かない (ヘッダーはプロセス置換で渡す)
+            if ! response=$(curl -sS --fail --max-time 30 --retry 3 --retry-delay 2 -G \
+              -H @<(printf 'Authorization: bearer %s\n' "$ACTIONS_ID_TOKEN_REQUEST_TOKEN") \
+              --data-urlencode "audience=https://iam.googleapis.com/$WORKLOAD_IDENTITY_PROVIDER" "$ACTIONS_ID_TOKEN_REQUEST_URL"); then
+              echo "::error::GitHub から ID トークンを取れませんでした。時間をおいて再実行してください"
+              exit 1
+            fi
+            id_token=$(jq -r '.value // empty' <<< "$response" 2> /dev/null || true)
+            if ! [[ "$id_token" =~ ^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$ ]]; then
+              echo "::error::ID トークンの形ではない値が返りました"
+              exit 1
+            fi
+            echo "::add-mask::$id_token"
+            # STS で、ID トークンを federated token (アクセストークン) に替える。繋がらない・429・5xx のときは 3 回まで試す (応答の本文は出さない)
+            payload=$(SUBJECT_TOKEN="$id_token" AUDIENCE="//iam.googleapis.com/$WORKLOAD_IDENTITY_PROVIDER" jq -n '{
+              grantType: "urn:ietf:params:oauth:grant-type:token-exchange",
+              requestedTokenType: "urn:ietf:params:oauth:token-type:access_token",
+              subjectTokenType: "urn:ietf:params:oauth:token-type:jwt",
+              scope: "https://www.googleapis.com/auth/cloud-platform",
+              audience: env.AUDIENCE,
+              subjectToken: env.SUBJECT_TOKEN
+            }')
+            connected=0
+            for attempt in 1 2 3; do
+              connected=0
+              # 本文はプロセス置換で渡す (コマンドラインにもファイルにも置かず、やり直しのたびに作り直す)
+              if response=$(curl -sS --max-time 30 -X POST -H "Content-Type: application/json" --data-binary @<(printf '%s' "$payload") -w $'\n%{http_code}' "$STS_URL"); then
+                connected=1
+                case "${response##*$'\n'}" in
+                  429 | 5??) ;;
+                  *) break ;;
+                esac
+              fi
+              if [ "$attempt" -lt 3 ]; then sleep "${STS_RETRY_DELAY:-2}"; fi
+            done
+            if [ "$connected" != "1" ]; then
+              echo "::error::STS ($STS_URL) に繋がりません"
+              exit 1
+            fi
+            status=${response##*$'\n'}
+            body=${response%$'\n'*}
+            token=""
+            if [ "$status" = "200" ]; then token=$(jq -r '.access_token // empty' <<< "$body" 2> /dev/null || true); fi
+            if [ -z "$token" ]; then
+              # トークンは出さず、STS の error だけを出す
+              detail=$(jq -r '[.error, .error_description] | map(select(type == "string")) | join(": ")' <<< "$body" 2> /dev/null || true)
+              echo "::error::STS でアクセストークンに替えられませんでした (HTTP $status): ${detail:-応答を読めません}"
+              exit 1
+            fi
+            echo "::add-mask::$token"
+            TOKEN=$token
+          }
+          SCRIPT
+          . "$RUNNER_TEMP/google-token.sh"
+          google_token
+          echo "access_token=$TOKEN" >> "$GITHUB_OUTPUT"
 
       - name: "置き場があるか確かめる"
         id: store
@@ -284,7 +294,9 @@ jobs:
         run: |
           # 無いまま push しても断られるため、ビルドする前に確かめる。
           # 作ったばかりの置き場は、権限が行き渡るまで (ふつう 2 分、長いと 7 分以上) 404 か 403 になるため、15 秒おきに最長 10 分、確かめ直す
+          . "$RUNNER_TEMP/google-token.sh"
           for attempt in $(seq 0 40); do
+            if [ "$attempt" -gt 0 ]; then google_token; fi
             status=$(curl -sS -o /dev/null --max-time 30 -w '%{http_code}' \
               -H @<(printf 'Authorization: Bearer %s\n' "$TOKEN") \
               "$AR_API/v1/projects/$PROJECT/locations/$LOCATION/repositories/$STORE") || {
@@ -330,7 +342,6 @@ jobs:
           CLOUD: ${{ inputs.cloud }}
           HOST: ${{ steps.check.outputs.host }}
           REGION: ${{ steps.check.outputs.region }}
-          TOKEN: ${{ steps.auth.outputs.access_token }}
           AWS_ACCESS_KEY_ID: ${{ steps.aws-auth.outputs.aws-access-key-id }}
           AWS_SECRET_ACCESS_KEY: ${{ steps.aws-auth.outputs.aws-secret-access-key }}
           AWS_SESSION_TOKEN: ${{ steps.aws-auth.outputs.aws-session-token }}
@@ -347,6 +358,9 @@ jobs:
             echo "::add-mask::$basic"
             authorization="Basic $basic"
           else
+            # 置き場を待つ間に、auth のトークンは切れていることがある
+            . "$RUNNER_TEMP/google-token.sh"
+            google_token
             username=oauth2accesstoken
             password=$TOKEN
             authorization="Bearer $TOKEN"
@@ -365,7 +379,9 @@ jobs:
         run: |
           headers=$(mktemp)
           # 置き場を読めたあとも、権限が行き渡るまで 403 が返ることがあるため、store と同じだけ確かめ直す
+          if [ "$CLOUD" = "google" ]; then . "$RUNNER_TEMP/google-token.sh"; fi
           for attempt in $(seq 0 40); do
+            if [ "$attempt" -gt 0 ]; then google_token; AUTHORIZATION="Bearer $TOKEN"; fi
             # マニフェストの一覧 (index) も受け付け、push したときと同じ digest を返させる
             status=$(curl -sS -o /dev/null -D "$headers" -w '%{http_code}' --head \
               -H "Authorization: $AUTHORIZATION" \
@@ -587,7 +603,15 @@ jobs:
         env:
           IMAGE: ${{ steps.check.outputs.image }}
           LAYERS: ${{ steps.load.outputs.layers }}
+          CLOUD: ${{ inputs.cloud }}
+          HOST: ${{ steps.check.outputs.host }}
         run: |
+          # ビルドと検査の間に、login のトークンは切れていることがある
+          if [ "$CLOUD" = "google" ]; then
+            . "$RUNNER_TEMP/google-token.sh"
+            google_token
+            docker login --username oauth2accesstoken --password-stdin "https://$HOST" <<< "$TOKEN"
+          fi
           mapfile -d '' -t args < "$RUNNER_TEMP/build-args"
           metadata="$RUNNER_TEMP/build-metadata.json"
           docker buildx build --push --metadata-file "$metadata" "${args[@]}"
