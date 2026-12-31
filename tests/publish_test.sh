@@ -253,12 +253,14 @@ done
 
 # ---- クラウドの認証 (auth・store・aws-auth) ----
 
-# WIF のトークンは、store・login の step に、auth の出力のまま渡す
-if [ "$(step_field store env.TOKEN)" = '${{ steps.auth.outputs.access_token }}' ] &&
-  [ "$(step_field login env.TOKEN)" = '${{ steps.auth.outputs.access_token }}' ]; then
-  pass "auth: store・login の step の TOKEN は、auth の出力 access_token"
+# WIF のトークンは 5 分で切れるので、auth の出力をそのまま使うのは、すぐ後の store の 1 回目だけ
+if [ "$(step_field store env.TOKEN)" = '${{ steps.auth.outputs.access_token }}' ] && [ "$(step_field login env.TOKEN)" = "null" ] &&
+  [ "$(step_field build env.CLOUD)" = '${{ inputs.cloud }}' ] && [ "$(step_field build env.HOST)" = '${{ steps.check.outputs.host }}' ] &&
+  [ "$(yq -r '.jobs.publish.env.WORKLOAD_IDENTITY_PROVIDER' "$workflow")" = '${{ inputs.workload_identity_provider }}' ] &&
+  [ "$(yq -r '.jobs.publish.env.STS_URL' "$workflow")" = "https://sts.googleapis.com/v1/token" ]; then
+  pass "auth: auth の出力を使うのは store だけで、ほかの step は取り直せる"
 else
-  fail "auth: TOKEN の渡し方が違う: $(step_field store env.TOKEN) / $(step_field login env.TOKEN)"
+  fail "auth: TOKEN の渡し方が違う: $(step_field store env.TOKEN) / $(step_field login env.TOKEN) / $(step_field build env)"
 fi
 if [ "$(yq -r '.jobs.publish.defaults.run.shell' "$workflow")" = "bash" ]; then
   pass "shell: run の step は bash (-eo pipefail) で動く"
@@ -289,6 +291,8 @@ import http.server, json, sys, urllib.parse
 LOG = sys.argv[2]
 FLAKY = [0]
 SEEN = {}
+TOKENS = [0]  # STS が出したトークンの数
+USED = {}
 class H(http.server.BaseHTTPRequestHandler):
     def send(self, code, body):
         data = json.dumps(body).encode()
@@ -300,8 +304,12 @@ class H(http.server.BaseHTTPRequestHandler):
     def log(self, **kw):
         with open(LOG, "a") as f:
             f.write(json.dumps(dict(method=self.command, path=self.path, auth=self.headers.get("Authorization"), **kw)) + "\n")
-    # 同じパスの 1・2 回目は code、3 回目からは then を返す
+    # 同じパスの 1・2 回目は code、3 回目からは then を返す。
+    # 本物のトークンは 5 分で切れるので、前に読んだあとに STS で取り直していなければ 401 を返す
     def later(self, code, then):
+        if USED.get(self.path) == TOKENS[0]:
+            return 401
+        USED[self.path] = TOKENS[0]
         SEEN[self.path] = SEEN.get(self.path, 0) + 1
         return code if SEEN[self.path] < 3 else then
     def do_HEAD(self):
@@ -343,6 +351,7 @@ class H(http.server.BaseHTTPRequestHandler):
             return self.send(403, {"error": "permission_denied", "error_description": "The caller does not have permission"})
         if body.get("subjectToken") != "aaa.bbb.ccc":
             return self.send(400, {"error": "invalid_grant", "error_description": "Invalid subject token"})
+        TOKENS[0] += 1
         self.send(200, {"access_token": "ya29.federated-token", "token_type": "Bearer", "expires_in": 3599})
     def log_message(self, *args):
         pass
@@ -454,7 +463,7 @@ else
   fail "auth (google): STS が断ったときの出力が違う: $(cat "$work/sts-fail.log")"
 fi
 
-store_env=(TOKEN="$access_token" AR_API="$fake" PROJECT=my-project LOCATION=asia-northeast1 GITHUB_REPOSITORY=theindiehacker/example
+store_env=("${auth_env[@]}" TOKEN="$access_token" AR_API="$fake" PROJECT=my-project LOCATION=asia-northeast1 GITHUB_REPOSITORY=theindiehacker/example
   GITHUB_REF_PROTECTED=true GITHUB_EVENT_NAME=push STORE_RETRY_DELAY=0)
 # 置き場 $1 を読んだ回数
 store_reads() { jq -c --arg store "$1" 'select(.path | endswith("/repositories/" + $store))' "$work/http.log" | wc -l | tr -d ' '; }
@@ -565,15 +574,15 @@ chmod +x "$work/bin/aws"
 docker_auth() {
   jq -r --arg host "$registry" '.auths[$host].auth // empty' "$work/docker-config/config.json" | base64 -d
 }
-aws_login_env=(CLOUD=aws HOST="$registry" REGION=ap-northeast-1 TOKEN= PATH="$work/bin:$PATH"
+aws_login_env=(CLOUD=aws HOST="$registry" REGION=ap-northeast-1 PATH="$work/bin:$PATH"
   AWS_ACCESS_KEY_ID=AKIAEXAMPLE AWS_SECRET_ACCESS_KEY=secret AWS_SESSION_TOKEN=session)
 
 : > "$work/env"
-if run_step login CLOUD=google HOST="$registry" REGION= TOKEN=google-token > /dev/null 2>&1 &&
-  [ "$(output authorization)" = "Bearer google-token" ] &&
-  [ "$(docker_auth)" = "oauth2accesstoken:google-token" ] &&
+if run_step login "${auth_env[@]}" CLOUD=google HOST="$registry" REGION= > /dev/null 2>&1 &&
+  [ "$(output authorization)" = "Bearer $access_token" ] &&
+  [ "$(docker_auth)" = "oauth2accesstoken:$access_token" ] &&
   grep -qxF "DOCKER_CONFIG=$work/docker-config" "$work/env"; then
-  pass "login (google): アクセストークンで、RUNNER_TEMP の中の DOCKER_CONFIG にログインし、Bearer を出す"
+  pass "login (google): 取り直したアクセストークンで、RUNNER_TEMP の中の DOCKER_CONFIG にログインし、Bearer を出す"
 else
   fail "login (google): 出力かログインが違う: $(cat "$work/output")"
 fi
@@ -634,11 +643,12 @@ else
 fi
 
 # 置き場の権限が行き渡る途中では、store が通ったあとも 403 が返ることがある
-fake_exists_env=(REGISTRY_URL="$fake" VERSION=v1.0.0 AUTHORIZATION="Bearer dummy" CLOUD=google STORE_RETRY_DELAY=0)
+fake_exists_env=("${auth_env[@]}" REGISTRY_URL="$fake" VERSION=v1.0.0 AUTHORIZATION="Bearer dummy" CLOUD=google STORE_RETRY_DELAY=0)
 heads() { jq -c 'select(.method == "HEAD")' "$work/http.log" | wc -l | tr -d ' '; }
 : > "$work/http.log"
-if run_step exists "${fake_exists_env[@]}" IMAGE_PATH=later-new/sample > /dev/null 2>&1 && [ "$(output exists)" = "false" ] && [ "$(heads)" = "3" ]; then
-  pass "exists: 403 が 2 回続いても待ち、タグが無ければ exists=false"
+if run_step exists "${fake_exists_env[@]}" IMAGE_PATH=later-new/sample > /dev/null 2>&1 && [ "$(output exists)" = "false" ] &&
+  [ "$(jq -r 'select(.method == "HEAD") | .auth' "$work/http.log" | tr '\n' ',')" = "Bearer dummy,Bearer $access_token,Bearer $access_token," ]; then
+  pass "exists: 403 が 2 回続いても、取り直したトークンで確かめ直し、タグが無ければ exists=false"
 else
   fail "exists: 403 のあとに 404 になっても、exists=false にならない: $(cat "$work/output")"
 fi
@@ -824,6 +834,24 @@ if [ -n "$built" ]; then
   else
     fail "build: org.opencontainers.image.source が違う: $source_label"
   fi
+fi
+
+# ビルドと検査に 5 分より長くかかると、login のトークンは切れているので、push の前に取り直す
+docker_config() { printf '{"auths":{"%s":{"auth":"%s"}}}' "$registry" "$(printf 'oauth2accesstoken:expired' | base64)" > "$work/docker-config/config.json"; }
+relogin_env=("${auth_env[@]}" HOST="$registry" DOCKER_CONFIG="$work/docker-config" IMAGE="$registry/$image_path" LAYERS="$layers")
+mkdir -p "$work/docker-config"
+run_step load "${load_env[@]}" VERSION=v1.0.5 > /dev/null 2>&1 || true
+docker_config
+if run_step build "${relogin_env[@]}" CLOUD=google > "$work/relogin.log" 2>&1 && [ "$(docker_auth)" = "oauth2accesstoken:$access_token" ]; then
+  pass "build (google): push の前に、トークンを取り直してログインする"
+else
+  fail "build (google): push の前にトークンを取り直さない: $(tail -5 "$work/relogin.log")"
+fi
+docker_config
+if run_step build "${relogin_env[@]}" CLOUD=aws > "$work/relogin.log" 2>&1 && [ "$(docker_auth)" = "oauth2accesstoken:expired" ]; then
+  pass "build (aws): login の認証のまま push する"
+else
+  fail "build (aws): login の認証を変えたか、push に失敗した: $(tail -5 "$work/relogin.log")"
 fi
 
 zero_layers="[\"sha256:$(printf '0%.0s' $(seq 64))\"]"
